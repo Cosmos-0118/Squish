@@ -2,12 +2,12 @@
   "tools": [
     {
       "name": "ffmpeg",
-      "version": "9.0.2",
+      "version": "9.1",
       "archiveType": "msys2-build",
       "destination": "ffmpeg",
       "build": {
         "script": "scripts/ffmpeg-slim/build-local.sh",
-        "tag": "n9.0.2",
+        "tag": "n9.1",
         "notes": "Compiled from the FFmpeg source tag with MSYS2 instead of downloaded: every public build links in speech recognition, extra AV1/VVC encoders and network/disc stacks Squish never uses (about 230 MB of DLLs, against about 74 MB here). No updateSource: bump version and tag together by hand, see docs/ffmpeg-slim-build.md."
       }
     },
@@ -29,9 +29,9 @@
     },
     {
       "name": "jpegli",
-      "version": "0.11.1",
-      "url": "https://github.com/libjxl/libjxl/releases/download/v0.11.1/jxl-x64-windows-static.zip",
-      "sha256": "8f53ebce91820c30c9fc9294f06380213c1e2e66b361718880580246b2be008e",
+      "version": "0.11.2",
+      "url": "https://github.com/libjxl/libjxl/releases/download/v0.11.2/jxl-x64-windows-static.zip",
+      "sha256": "97dc815bdd99ba243d8502050357342cf649251a5df069f8c3daee6828cbe0ce",
       "archiveType": "zip",
       "destination": "jpegli",
       "include": [
@@ -39,7 +39,9 @@
       ],
       "updateSource": {
         "type": "github-release",
-        "repo": "libjxl/libjxl"
+        "repo": "libjxl/libjxl",
+        "skipVersions": [ "0.12.0", "0.13.0" ],
+        "skipReason": "libjxl 0.12.0 and 0.13.0 dropped cjpegli.exe (jpegli moved to google/jpegli, which publishes no Windows binaries yet), so 0.11.2 is the latest release that ships it."
       }
     },
     {

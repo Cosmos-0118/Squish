@@ -313,20 +313,40 @@ internal sealed class ImageEncoders
         }
 
         var output = _temp.New("squish-avif", "avif");
-        var args = new List<string>
-        {
-            "--qcolor", Math.Clamp(quality, 0, 100).ToString(CultureInfo.InvariantCulture),
-            "--qalpha", "90",
-            "--speed", Math.Clamp(speed, 0, 10).ToString(CultureInfo.InvariantCulture),
-            "--jobs", "all",
-            "--depth", "8",
-            "--yuv", chroma == ChromaSubsampling.Full444 ? "444" : "420",
-            "--ignore-exif", "--ignore-xmp",
-            stagingPng.Value,
-            output.Value
-        };
 
-        var result = await RunToolAsync(avifenc, args, Quiet, token).ConfigureAwait(false);
+        // 10-bit is part of AVIF Main, which every modern decoder handles, and costs fewer bytes at the same score. SharpYUV
+        // keeps chroma detail through 4:2:0 conversion, but older avifenc builds do not know the flag.
+        List<string> BuildArgs(bool sharpYuv)
+        {
+            var args = new List<string>
+            {
+                "--qcolor", Math.Clamp(quality, 0, 100).ToString(CultureInfo.InvariantCulture),
+                "--qalpha", "90",
+                "--speed", Math.Clamp(speed, 0, 10).ToString(CultureInfo.InvariantCulture),
+                "--jobs", "all",
+                "--depth", "10",
+                "--yuv", chroma == ChromaSubsampling.Full444 ? "444" : "420"
+            };
+
+            if (sharpYuv)
+            {
+                args.Add("--sharpyuv");
+            }
+
+            args.Add("--ignore-exif");
+            args.Add("--ignore-xmp");
+            args.Add(stagingPng.Value);
+            args.Add(output.Value);
+            return args;
+        }
+
+        var useSharpYuv = chroma == ChromaSubsampling.Subsampled420;
+        var result = await RunToolAsync(avifenc, BuildArgs(useSharpYuv), Quiet, token).ConfigureAwait(false);
+        if (useSharpYuv && !Succeeded(result, output))
+        {
+            result = await RunToolAsync(avifenc, BuildArgs(sharpYuv: false), Quiet, token).ConfigureAwait(false);
+        }
+
         return Succeeded(result, output) ? output : null;
     }
 

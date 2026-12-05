@@ -121,6 +121,8 @@ public sealed class VideoPipelineFixPlanTests
         Assert.True(index >= 0);
         Assert.Contains("tune=0", args[index + 1]);
         Assert.Contains("enable-variance-boost=1", args[index + 1]);
+        Assert.Contains("enable-qm=1", args[index + 1]);
+        Assert.Contains("qm-min=0", args[index + 1]);
     }
 
     // ---- filters ---------------------------------------------------------------------------------------------

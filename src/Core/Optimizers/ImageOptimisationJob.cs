@@ -682,7 +682,10 @@ internal sealed class ImageOptimisationJob : IDisposable
             return null;
         }
 
-        var polished = await _encoders.OptimisePngLosslessAsync(bestFile.Value, 3, zopfli: false, strip, _token).ConfigureAwait(false);
+        // Palette PNGs deflate well with a deeper search; Zopfli only where LosslessPngAsync would also use it.
+        var polishLevel = reference.PixelCount <= 2_000_000 ? 4 : 3;
+        var polishZopfli = _aggressive && reference.PixelCount <= 1_000_000;
+        var polished = await _encoders.OptimisePngLosslessAsync(bestFile.Value, polishLevel, polishZopfli, strip, _token).ConfigureAwait(false);
         var final = polished ?? bestFile.Value;
         return new ImageCandidate(final, "png", $"Quantised PNG palette (pngquant q{bestQuality})", SafeSize(final), true, bestScore);
     }
@@ -806,12 +809,17 @@ internal sealed class ImageOptimisationJob : IDisposable
         var allowWebp = onlyFormat is null ? _options.AdvancedCodecs.AllowWebpOutput : onlyFormat == SourceFormat.WebP;
         var allowAvif = onlyFormat is null ? _options.AdvancedCodecs.AllowAvifOutput : onlyFormat == SourceFormat.Avif;
         var chroma = content.Kind == ImageContentKind.Photograph ? ChromaSubsampling.Subsampled420 : ChromaSubsampling.Full444;
-        ImageCandidate? webp = null;
-        ImageCandidate? avif = null;
         // One cache for the whole method, so the lossless encode and a whole-image lossy search share a staging PNG.
         using var stagingCache = new StagingCache(_encoders);
 
-        if (allowWebp && _encoders.HasWebp)
+        var runWebp = allowWebp && _encoders.HasWebp;
+        var searchable = GuardEnabled && PerceptualReference.IsSupported(reference);
+        var runAvif = allowAvif && _encoders.HasAvif && searchable;
+        // AVIF at speed 4-6 is far slower than WebP, so when both run they go side by side and judge the picture against one
+        // shared reference (and its prepared pyramid) and one full-frame verification gate, as the JPEG guard does.
+        PerceptualReference? shared = null;
+        Verification? sharedVerification = null;
+        async Task<ImageCandidate?> WebpAsync()
         {
             ImageCandidate? losslessWebp = null;
             if (content.Kind != ImageContentKind.Photograph)
@@ -824,11 +832,12 @@ internal sealed class ImageOptimisationJob : IDisposable
             }
 
             ImageCandidate? lossyWebp = null;
-            if (GuardEnabled && PerceptualReference.IsSupported(reference))
+            if (searchable)
             {
-                using var perceptual = PerceptualReference.Create(reference);
-                var encoded = await SearchLossyAsync(reference, perceptual, _options.MinimumLossyQuality, _options.MaximumLossyQuality,
-                    async (image, quality, token) => await _encoders.EncodeWebpAsync(stagingCache.Get(image), quality, lossless: false, token).ConfigureAwait(false)).ConfigureAwait(false);
+                using var own = shared is null ? PerceptualReference.Create(reference) : null;
+                var encoded = await SearchLossyAsync(reference, shared ?? own!, _options.MinimumLossyQuality, _options.MaximumLossyQuality,
+                    async (image, quality, token) => await _encoders.EncodeWebpAsync(stagingCache.Get(image), quality, lossless: false, token).ConfigureAwait(false),
+                    verification: sharedVerification).ConfigureAwait(false);
                 if (encoded is not null)
                 {
                     lossyWebp = new ImageCandidate(encoded.File, "webp", $"WebP q{encoded.Quality}", SafeSize(encoded.File), true, encoded.Score);
@@ -836,19 +845,46 @@ internal sealed class ImageOptimisationJob : IDisposable
             }
 
             // Lossless is the baseline for graphics; the guarded lossy encode has to beat it by the usual margin.
-            webp = PickBest(losslessWebp, lossyWebp);
+            return PickBest(losslessWebp, lossyWebp);
         }
 
-        if (allowAvif && _encoders.HasAvif && GuardEnabled && PerceptualReference.IsSupported(reference))
+        async Task<ImageCandidate?> AvifAsync()
         {
-            using var perceptual = PerceptualReference.Create(reference);
-            var encoded = await SearchLossyAsync(reference, perceptual, _options.MinimumLossyQuality, _options.MaximumLossyQuality,
-                async (image, quality, token) => await _encoders.EncodeAvifAsync(stagingCache.Get(image), quality, chroma, speed: 6, token).ConfigureAwait(false),
-                iterations: 5).ConfigureAwait(false);
-            if (encoded is not null)
+            using var own = shared is null ? PerceptualReference.Create(reference) : null;
+            // Aggressive mode buys ~6% more at the same score for a slower preset.
+            var speed = _aggressive ? 4 : 6;
+            var encoded = await SearchLossyAsync(reference, shared ?? own!, _options.MinimumLossyQuality, _options.MaximumLossyQuality,
+                async (image, quality, token) => await _encoders.EncodeAvifAsync(stagingCache.Get(image), quality, chroma, speed, token).ConfigureAwait(false),
+                iterations: 5, verification: sharedVerification).ConfigureAwait(false);
+            return encoded is null
+                ? null
+                : new ImageCandidate(encoded.File, "avif", $"AVIF q{encoded.Quality}", SafeSize(encoded.File), true, encoded.Score);
+        }
+
+        ImageCandidate? webp;
+        ImageCandidate? avif;
+        try
+        {
+            if (runWebp && runAvif)
             {
-                avif = new ImageCandidate(encoded.File, "avif", $"AVIF q{encoded.Quality}", SafeSize(encoded.File), true, encoded.Score);
+                shared = PerceptualReference.Create(reference);
+                if (!shared.IsWholeImage)
+                {
+                    sharedVerification = new Verification(PerceptualReference.CreateFullCoverage(reference), ownsReference: true);
+                }
             }
+
+            var webpTask = runWebp ? WebpAsync() : Task.FromResult<ImageCandidate?>(null);
+            var avifTask = runAvif ? AvifAsync() : Task.FromResult<ImageCandidate?>(null);
+            // WhenAll completes only once both searches have, so nothing is still scoring when the references go.
+            await Task.WhenAll(webpTask, avifTask).ConfigureAwait(false);
+            webp = webpTask.Result;
+            avif = avifTask.Result;
+        }
+        finally
+        {
+            sharedVerification?.Dispose();
+            shared?.Dispose();
         }
 
         var best = PickBest(webp, avif);
@@ -1402,24 +1438,31 @@ internal sealed class ImageOptimisationJob : IDisposable
         }
     }
 
-    /// <summary>Writes each distinct raster to a staging PNG once, however many qualities are tried.</summary>
+    /// <summary>
+    /// Writes each distinct raster to a staging PNG once, however many qualities are tried or searches ask at the same time.
+    /// </summary>
     private sealed class StagingCache : IDisposable
     {
         private readonly ImageEncoders _encoders;
-        private RasterImage? _image;
-        private FilePath _file;
+        private readonly object _gate = new();
+        private readonly Dictionary<RasterImage, FilePath> _files = new(ReferenceEqualityComparer.Instance);
 
         public StagingCache(ImageEncoders encoders) => _encoders = encoders;
 
         public FilePath Get(RasterImage image)
         {
-            if (!ReferenceEquals(image, _image))
+            // Held across the write on purpose: a concurrent search asking for the same raster waits for this file instead
+            // of writing its own copy.
+            lock (_gate)
             {
-                _file = _encoders.WritePngStaging(image);
-                _image = image;
-            }
+                if (!_files.TryGetValue(image, out var file))
+                {
+                    file = _encoders.WritePngStaging(image);
+                    _files[image] = file;
+                }
 
-            return _file;
+                return file;
+            }
         }
 
         public void Dispose()

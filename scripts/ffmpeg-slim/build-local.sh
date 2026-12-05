@@ -24,7 +24,7 @@
 # The codec libraries are MSYS2's shared DLLs, so they are bundled next to FFmpeg (nothing is needed from MSYS2 at run time).
 set -euo pipefail
 
-tag="${1:-n9.0.2}"
+tag="${1:-n9.1}"
 work="${2:-$(pwd)/ffmpeg-slim-build}"
 stage_out="${3:-}"
 mingw="${MINGW_PREFIX:-/ucrt64}"

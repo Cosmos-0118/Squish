@@ -1828,10 +1828,11 @@ public sealed class VideoOptimiser : IOptimiser
 
     /// <summary>
     /// SVT-AV1 ships tuned for PSNR (tune=1) with variance boost off, which smooths fine texture and bands in flat or dark
-    /// areas. tune=0 (visual quality) plus variance boost spends bits where the eye notices, which is what the SSIMULACRA2
+    /// areas. tune=0 (visual quality) plus variance boost spends bits where the eye notices, and frequency-adaptive
+    /// quantization matrices (enable-qm=1, qm-min=0: full flatness range) keep fine detail, which is what the SSIMULACRA2
     /// search rewards: the same score is reached at a higher CRF.
     /// </summary>
-    private static readonly string[] Svtav1VisualTuning = { "-svtav1-params", "tune=0:enable-variance-boost=1" };
+    private static readonly string[] Svtav1VisualTuning = { "-svtav1-params", "tune=0:enable-variance-boost=1:enable-qm=1:qm-min=0" };
 
     private static VideoEncoderSelection? CreateSoftwareSelection(VideoOptimiserOptions options, VideoCodec codec, bool aggressive, bool forceMp4, string requestedExtension, VideoProbeInfo? probe)
     {
