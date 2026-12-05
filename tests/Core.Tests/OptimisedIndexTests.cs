@@ -49,6 +49,8 @@ public class OptimisedIndexTests : IDisposable
         var changed = new byte[4096];
         new Random(99).NextBytes(changed);
         File.WriteAllBytes(file.Value, changed);
+        // Coarse filesystem clocks can leave the rewrite with the recorded timestamp; make it differ so the content check runs.
+        File.SetLastWriteTimeUtc(file.Value, DateTime.UtcNow.AddDays(-1));
 
         Assert.False(index.IsKnown(file));
     }
