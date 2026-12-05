@@ -56,7 +56,7 @@ $all = 'BackgroundService.Tests', 'CliBridge.Tests', 'Core.Tests', 'Squish.App.T
 # Source changes follow the project reference graph.
 Assert-Plan 'CLI change runs only CLI tests' -Files 'src/CliBridge/Program.cs' -Tests 'CliBridge.Tests' -Publish $true
 Assert-Plan 'Core change runs everything downstream' -Files 'src/Core/Imaging/ImageIO.cs' -Tests $all -Tools 'Core.Tests' -Publish $true
-Assert-Plan 'Background service change runs its tests and the app tests' -Files 'src/BackgroundService/Worker.cs' -Tests 'BackgroundService.Tests', 'Squish.App.Tests' -Publish $true
+Assert-Plan 'Background service change runs its tests, the CLI tests and the app tests' -Files 'src/BackgroundService/Worker.cs' -Tests 'BackgroundService.Tests', 'CliBridge.Tests', 'Squish.App.Tests' -Publish $true
 Assert-Plan 'App change runs only app tests' -Files 'src/App/MainWindow.xaml' -Tests 'Squish.App.Tests' -Publish $true
 Assert-Plan 'Explorer integration has no tests but still publishes' -Files 'src/Integrations/Explorer/ExplorerRegistration.cs' -Publish $true
 
