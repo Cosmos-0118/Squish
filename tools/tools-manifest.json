@@ -40,7 +40,10 @@
       "updateSource": {
         "type": "github-release",
         "repo": "libjxl/libjxl",
-        "skipVersions": [ "0.12.0", "0.13.0" ],
+        "skipVersions": [
+          "0.12.0",
+          "0.13.0"
+        ],
         "skipReason": "libjxl 0.12.0 and 0.13.0 dropped cjpegli.exe (jpegli moved to google/jpegli, which publishes no Windows binaries yet), so 0.11.2 is the latest release that ships it."
       }
     },
@@ -90,9 +93,9 @@
     },
     {
       "name": "qpdf",
-      "version": "12.4.2",
-      "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2-msvc64.zip",
-      "sha256": "db87077e683630c1217e0e8f9a20a9749d952ab676e881c3689187763a5de25d",
+      "version": "12.4.3",
+      "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.3/qpdf-12.4.3-msvc64.zip",
+      "sha256": "ca71e0cf021ba87613d791ac4c5ce735c10b6e21aee3ed1dae40a87f48cb7e30",
       "archiveType": "zip",
       "destination": "qpdf",
       "include": [
@@ -131,7 +134,9 @@
         "type": "page-regex",
         "url": "https://eternallybored.org/misc/gifsicle/",
         "pattern": "gifsicle-(?<version>[0-9.]+)-win64\\.zip",
-        "skipVersions": [ "1.97" ],
+        "skipVersions": [
+          "1.97"
+        ],
         "skipReason": "gifsicle 1.97 --lossy barely shrinks anything (fixed upstream in 1.98), so the lossy GIF search finds no savings. Waiting for a Windows build of 1.98 or later."
       }
     }
