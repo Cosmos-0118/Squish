@@ -26,13 +26,14 @@ public sealed class EmbeddedPicturesTests
     public void OnlySmallPicturesUnderTheGuardDropTheSecondEncoder()
     {
         var options = ImageOptimiserOptions.Default;
-        Assert.True(EmbeddedPictures.UseJpegliOnly(options, 640 * 480, hasJpegli: true));
-        Assert.False(EmbeddedPictures.UseJpegliOnly(options, 640 * 480, hasJpegli: false));
-        Assert.False(EmbeddedPictures.UseJpegliOnly(options, EmbeddedPictures.JpegliOnlyMaxPixels + 1, hasJpegli: true));
+        Assert.True(EmbeddedPictures.UseJpegliOnly(options, 640 * 480, hasJpegli: true, aggressive: false));
+        Assert.False(EmbeddedPictures.UseJpegliOnly(options, 640 * 480, hasJpegli: false, aggressive: false));
+        Assert.False(EmbeddedPictures.UseJpegliOnly(options, 640 * 480, hasJpegli: true, aggressive: true));
+        Assert.False(EmbeddedPictures.UseJpegliOnly(options, EmbeddedPictures.JpegliOnlyMaxPixels + 1, hasJpegli: true, aggressive: false));
 
         // Without the guard nothing is searched: the one fixed-quality encode is mozjpeg's.
         var unguarded = options with { PerceptualGuard = options.PerceptualGuard with { Enabled = false } };
-        Assert.False(EmbeddedPictures.UseJpegliOnly(unguarded, 640 * 480, hasJpegli: true));
+        Assert.False(EmbeddedPictures.UseJpegliOnly(unguarded, 640 * 480, hasJpegli: true, aggressive: false));
     }
 
     [Fact]

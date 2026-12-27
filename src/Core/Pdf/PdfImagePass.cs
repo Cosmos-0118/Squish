@@ -938,7 +938,7 @@ internal sealed class PdfImagePass
     }
 
     private bool JpegliOnly(int width, int height)
-        => EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, (long)width * height, _encoders.HasJpegli);
+        => EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, (long)width * height, _encoders.HasJpegli, _aggressive);
 
     private async Task<(JpegInfo? Info, int Orientation)> InspectJpegAsync(string file)
     {

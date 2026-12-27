@@ -328,7 +328,7 @@ internal sealed class DocumentOptimisationJob : IDisposable
             var probe = ImageIO.Probe(stagedFile.Value);
             var pixels = probe is null ? 1 : (long)probe.Width * probe.Height;
             using var lease = await budget.AcquireAsync(pixels, _token).ConfigureAwait(false);
-            var result = await OptimisePictureAsync(stagedFile, format, longEdge, EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, pixels, hasJpegli)).ConfigureAwait(false);
+            var result = await OptimisePictureAsync(stagedFile, format, longEdge, EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, pixels, hasJpegli, _aggressive)).ConfigureAwait(false);
             var count = Interlocked.Increment(ref done);
             _context.ReportProgress(8 + 60.0 * count / ordered.Count, $"Optimised picture {count} of {ordered.Count}");
             if (result is { } outputFile)
