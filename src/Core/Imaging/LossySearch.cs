@@ -39,24 +39,27 @@ internal static class LossySearch
     /// <summary>
     /// Evaluates <paramref name="evaluate"/> over [<paramref name="lowest"/>, <paramref name="highest"/>].
     /// The callback encodes at the given quality and returns the score (or null when encoding failed).
-    /// <paramref name="maxIterations"/> bounds the evaluations after the ceiling probe, which is always made.
+    /// <paramref name="maxIterations"/> bounds the evaluations after the first bracket has been established.
     /// </summary>
+    /// <param name="startHint">
+    /// Where the answer usually lies. The search then starts there instead of at the ceiling, which nearly always passes and
+    /// is the most expensive encode of all; the ceiling is only tried when qualities near the hint miss the target.
+    /// </param>
+    /// <param name="tolerance">
+    /// Stop as soon as a passing score is within this many points above the target: the last quality step or two is worth
+    /// about a percent of the file, and costs one or two more encodes to pin down. 0 finds the exact lowest passing quality.
+    /// </param>
     public static async Task<int?> FindLowestPassingAsync(
         int lowest,
         int highest,
         double targetScore,
         Func<int, CancellationToken, Task<double?>> evaluate,
         int maxIterations,
-        CancellationToken token)
+        CancellationToken token,
+        int? startHint = null,
+        double tolerance = 0)
     {
         if (lowest > highest)
-        {
-            return null;
-        }
-
-        // The ceiling must work at all, otherwise nothing in the window will.
-        var top = await evaluate(highest, token).ConfigureAwait(false);
-        if (top is null || top.Value < targetScore)
         {
             return null;
         }
@@ -64,18 +67,54 @@ internal static class LossySearch
         var targetDistortion = Distortion(targetScore);
 
         // Invariant: `pass` meets the target, `fail` (when it really was measured) does not, and the answer lies in (fail, pass].
-        var pass = highest;
-        var passDistortion = Distortion(top.Value);
         var fail = lowest - 1;                 // virtual until a probe fails: nothing below `lowest` is ever evaluated
         var failDistortion = double.NaN;       // NaN: unknown (virtual, or the encode failed and gave no score)
-        var measured = new List<(int Quality, double Distortion)> { (highest, passDistortion) };
+        var measured = new List<(int Quality, double Distortion)>();
+        var pass = highest + 1;                // no passing quality yet
+        var passDistortion = double.NaN;
+        var next = startHint is { } hint ? Math.Clamp(hint, lowest, highest) : highest;
+        while (pass > highest)
+        {
+            token.ThrowIfCancellationRequested();
+            var first = await evaluate(next, token).ConfigureAwait(false);
+            if (first is { } firstScore)
+            {
+                measured.Add((next, Distortion(firstScore)));
+                if (firstScore >= targetScore)
+                {
+                    if (firstScore - targetScore <= tolerance)
+                    {
+                        return next;
+                    }
+
+                    pass = next;
+                    passDistortion = Distortion(firstScore);
+                    break;
+                }
+            }
+
+            // The ceiling must work at all, otherwise nothing in the window will.
+            if (next == highest)
+            {
+                return null;
+            }
+
+            // The hint was too low: follow the distortion slope upwards once, then settle it at the ceiling.
+            var predicted = first is { } missed && measured.Count == 1
+                ? next + (int)Math.Ceiling((Distortion(missed) - targetDistortion) / PriorSlope) + 1
+                : highest;
+            fail = next;
+            failDistortion = first is { } low ? Distortion(low) : double.NaN;
+            next = Math.Clamp(predicted, next + 1, highest);
+        }
+
         var budget = Math.Max(1, maxIterations);
 
         while (pass - fail > 1 && budget > 0)
         {
             token.ThrowIfCancellationRequested();
 
-            var next = ChooseNext(fail, failDistortion, pass, passDistortion, targetDistortion, measured, budget);
+            next = ChooseNext(fail, failDistortion, pass, passDistortion, targetDistortion, measured, budget);
             budget--;
 
             var score = await evaluate(next, token).ConfigureAwait(false);
@@ -88,6 +127,10 @@ internal static class LossySearch
             {
                 pass = next;
                 passDistortion = Distortion(passing);
+                if (passing - targetScore <= tolerance)
+                {
+                    break;
+                }
             }
             else
             {

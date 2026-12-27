@@ -118,6 +118,7 @@ public static class ProcessRunner
             }
         };
 
+        var clock = Stopwatch.StartNew();
         if (!process.Start())
         {
             throw new InvalidOperationException($"Unable to start process '{command}'");
@@ -155,6 +156,7 @@ public static class ProcessRunner
 
         await Task.WhenAll(stdoutCompletion.Task, stderrCompletion.Task).ConfigureAwait(false);
 
+        Log.Debug($"{Path.GetFileNameWithoutExtension(executable)} took {clock.ElapsedMilliseconds} ms");
         var result = new ProcessResult(command, args, process.ExitCode, stdout.ToString().TrimEnd(), stderr.ToString().TrimEnd());
         if (options.ThrowOnError && result.ExitCode != 0)
         {

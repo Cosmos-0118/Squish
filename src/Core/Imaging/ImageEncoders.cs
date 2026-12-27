@@ -30,9 +30,10 @@ internal sealed class ImageEncoders
 {
     private static readonly ProcessRunnerOptions Quiet = ProcessRunnerOptions.Create(throwOnError: false);
 
-    // Every encoder is its own process and the lossy searches of all running jobs spawn them side by side; a few cores' worth
-    // is plenty, and more only multiplies the coefficient buffers each one holds. Process-wide, across jobs.
-    private static readonly SemaphoreSlim EncoderGate = new(Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
+    // Every encoder is its own process, mostly single-threaded, and the lossy searches of all running jobs spawn them side by
+    // side: enough of them to keep the machine busy, minus one core for the user. Process-wide, across jobs; full-frame
+    // encodes, which hold large coefficient buffers, are additionally limited to one per job.
+    private static readonly SemaphoreSlim EncoderGate = new(Math.Clamp(Environment.ProcessorCount - 1, 2, 8));
 
     private static async Task<ProcessResult> RunToolAsync(string command, IEnumerable<string> arguments, ProcessRunnerOptions options, CancellationToken token)
     {
@@ -240,7 +241,8 @@ internal sealed class ImageEncoders
     /// Lossy palette quantisation (pngquant). Returns null when pngquant cannot reach <paramref name="minQuality"/>
     /// (exit code 99), which is exactly the signal we want: "this image does not survive quantisation".
     /// </summary>
-    public async Task<FilePath?> QuantisePngAsync(FilePath source, int minQuality, int maxQuality, int speed, CancellationToken token)
+    /// <param name="dither">Floyd-Steinberg dithering: hides banding in gradients, but its noise deflates badly.</param>
+    public async Task<FilePath?> QuantisePngAsync(FilePath source, int minQuality, int maxQuality, int speed, CancellationToken token, bool dither = true)
     {
         if (_tools.Pngquant is not { } pngquant)
         {
@@ -248,14 +250,19 @@ internal sealed class ImageEncoders
         }
 
         var output = _temp.New("squish-pq", "png");
-        var args = new[]
+        var args = new List<string>
         {
             "--quality", $"{Math.Clamp(minQuality, 0, 100)}-{Math.Clamp(maxQuality, 0, 100)}",
             "--speed", Math.Clamp(speed, 1, 11).ToString(CultureInfo.InvariantCulture),
-            "--strip", "--force", "--skip-if-larger",
-            "--output", output.Value,
-            source.Value
+            "--strip", "--force", "--skip-if-larger"
         };
+
+        if (!dither)
+        {
+            args.Add("--nofs");
+        }
+
+        args.AddRange(new[] { "--output", output.Value, source.Value });
 
         var result = await RunToolAsync(pngquant, args, Quiet, token).ConfigureAwait(false);
         return Succeeded(result, output) ? output : null;

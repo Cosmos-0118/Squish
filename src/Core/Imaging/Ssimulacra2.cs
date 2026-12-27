@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Squish.Core.Shared;
@@ -566,11 +569,68 @@ internal static class Ssimulacra2
         return Summarise(perChannel, w * h);
     }
 
+    // Sums are accumulated per fixed-size block and added in order, so the result does not depend on thread scheduling.
+    private const int BlockPixels = 64 * 1024;
+
     private static (double S0, double S1, double[] Edge) AccumulateChannel(float[] a, float[] b, float[] mu1, float[] mu2, float[] s11, float[] s22, float[] s12, int pixels)
     {
-        double sum0 = 0, sum1 = 0;
-        var e = new double[4];
-        for (var i = 0; i < pixels; i++)
+        var blocks = (pixels + BlockPixels - 1) / BlockPixels;
+        var partial = new double[blocks * 6];
+        ForBlocks(blocks, block =>
+        {
+            var start = block * BlockPixels;
+            AccumulateBlock(a, b, mu1, mu2, s11, s22, s12, start, Math.Min(pixels, start + BlockPixels), partial.AsSpan(block * 6, 6));
+        });
+
+        var total = new double[6];
+        for (var i = 0; i < partial.Length; i++)
+        {
+            total[i % 6] += partial[i];
+        }
+
+        return (total[0], total[1], total[2..]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AccumulateBlock(float[] a, float[] b, float[] mu1, float[] mu2, float[] s11, float[] s22, float[] s12, int start, int end, Span<double> sums)
+    {
+        var lanes = Vector<float>.Count;
+        var i = start;
+        double d1 = 0, d4 = 0, artifact1 = 0, artifact4 = 0, lost1 = 0, lost4 = 0;
+
+        if (Vector.IsHardwareAccelerated && end - start >= lanes)
+        {
+            var one = Vector<float>.One;
+            var two = new Vector<float>(2f);
+            var c2 = new Vector<float>(C2);
+            Vector<double> vd1 = default, vd4 = default, va1 = default, va4 = default, vl1 = default, vl4 = default;
+            for (; i <= end - lanes; i += lanes)
+            {
+                var m1 = new Vector<float>(mu1, i);
+                var m2 = new Vector<float>(mu2, i);
+                var dm = m1 - m2;
+                var numM = one - dm * dm;
+                var numS = two * (new Vector<float>(s12, i) - m1 * m2) + c2;
+                var denS = (new Vector<float>(s11, i) - m1 * m1) + (new Vector<float>(s22, i) - m2 * m2) + c2;
+                AddPowers(Vector.Max(Vector<float>.Zero, one - numM * numS / denS), ref vd1, ref vd4);
+
+                // (|b - m2| - |a - m1|) / (1 + |a - m1|) is num / den - 1 without losing digits to the ones cancelling out.
+                var errorB = Vector.Abs(new Vector<float>(b, i) - m2);
+                var errorA = Vector.Abs(new Vector<float>(a, i) - m1);
+                var ratio = (errorB - errorA) / (one + errorA);
+                AddPowers(Vector.Max(ratio, Vector<float>.Zero), ref va1, ref va4);
+                AddPowers(Vector.Max(-ratio, Vector<float>.Zero), ref vl1, ref vl4);
+            }
+
+            d1 = Vector.Sum(vd1);
+            d4 = Vector.Sum(vd4);
+            artifact1 = Vector.Sum(va1);
+            artifact4 = Vector.Sum(va4);
+            lost1 = Vector.Sum(vl1);
+            lost4 = Vector.Sum(vl4);
+        }
+
+        for (; i < end; i++)
         {
             var m1 = mu1[i];
             var m2 = mu2[i];
@@ -579,21 +639,52 @@ internal static class Ssimulacra2
             var numS = 2.0f * (s12[i] - m1 * m2) + C2;
             var denS = (s11[i] - m1 * m1) + (s22[i] - m2 * m2) + C2;
             var d = Math.Max(0.0, 1.0 - (double)(numM * numS / denS));
-            sum0 += d;
-            sum1 += Pow4(d);
+            d1 += d;
+            d4 += Pow4(d);
 
             var num = 1.0 + Math.Abs(b[i] - m2);
             var den = 1.0 + Math.Abs(a[i] - m1);
-            var d1 = num / den - 1.0;
-            var artifact = Math.Max(d1, 0.0);
-            var lost = Math.Max(-d1, 0.0);
-            e[0] += artifact;
-            e[1] += Pow4(artifact);
-            e[2] += lost;
-            e[3] += Pow4(lost);
+            var ratio = num / den - 1.0;
+            var artifact = Math.Max(ratio, 0.0);
+            var lost = Math.Max(-ratio, 0.0);
+            artifact1 += artifact;
+            artifact4 += Pow4(artifact);
+            lost1 += lost;
+            lost4 += Pow4(lost);
         }
 
-        return (sum0, sum1, e);
+        sums[0] = d1;
+        sums[1] = d4;
+        sums[2] = artifact1;
+        sums[3] = artifact4;
+        sums[4] = lost1;
+        sums[5] = lost4;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddPowers(Vector<float> value, ref Vector<double> sum, ref Vector<double> sum4)
+    {
+        Vector.Widen(value, out var low, out var high);
+        sum += low + high;
+        low *= low;
+        high *= high;
+        sum4 += low * low + high * high;
+    }
+
+    /// <summary>Runs <paramref name="body"/> for every block, on the calling thread when there is only one.</summary>
+    private static void ForBlocks(int blocks, Action<int> body)
+    {
+        if (blocks <= 1)
+        {
+            if (blocks == 1)
+            {
+                body(0);
+            }
+
+            return;
+        }
+
+        Parallel.For(0, blocks, body);
     }
 
     private static (double[] Ssim, double[] Edge) Summarise((double S0, double S1, double[] Edge)[] perChannel, int pixels)
@@ -652,18 +743,10 @@ internal static class Ssimulacra2
     {
         var count = width * height;
         var planes = new[] { Rent(count, pooled), Rent(count, pooled), Rent(count, pooled) };
-        var lut = SrgbToLinear;
 
         if (channels == 3)
         {
-            for (var i = 0; i < count; i++)
-            {
-                var o = i * stride;
-                planes[0][i] = lut[pixels[o]];
-                planes[1][i] = lut[pixels[o + 1]];
-                planes[2][i] = lut[pixels[o + 2]];
-            }
-
+            OpaqueToLinear(pixels, count, stride, planes[0], planes[1], planes[2]);
             return planes;
         }
 
@@ -678,6 +761,24 @@ internal static class Ssimulacra2
         }
 
         return planes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void OpaqueToLinear(ReadOnlySpan<byte> pixels, int count, int stride, float[] red, float[] green, float[] blue)
+    {
+        // The table has one entry per byte value and the slice covers every pixel, so neither lookup needs a range check.
+        ref var lut = ref MemoryMarshal.GetArrayDataReference(SrgbToLinear);
+        ref var source = ref MemoryMarshal.GetReference(pixels[..(count * stride)]);
+        var r = red.AsSpan(0, count);
+        var g = green.AsSpan(0, count);
+        var b = blue.AsSpan(0, count);
+        for (var i = 0; i < r.Length; i++)
+        {
+            ref var pixel = ref Unsafe.Add(ref source, (nint)i * stride);
+            r[i] = Unsafe.Add(ref lut, (nint)pixel);
+            g[i] = Unsafe.Add(ref lut, (nint)Unsafe.Add(ref pixel, 1));
+            b[i] = Unsafe.Add(ref lut, (nint)Unsafe.Add(ref pixel, 2));
+        }
     }
 
     private static float EncodedToLinear(float v)
@@ -697,35 +798,78 @@ internal static class Ssimulacra2
         return lut;
     }
 
+    private const double M00 = 0.30, M01 = 1.0 - 0.078 - 0.30, M02 = 0.078;
+    private const double M10 = 0.23, M11 = 1.0 - 0.078 - 0.23, M12 = 0.078;
+    private const double M20 = 0.24342268924547819, M21 = 0.20476744424496821, M22 = 1.0 - M20 - M21;
+    private const double OpsinBias = 0.0037930732552754493;
+
     private static void ToXyb(float[][] planes, int count)
-    {
-        const double m00 = 0.30, m01 = 1.0 - 0.078 - 0.30, m02 = 0.078;
-        const double m10 = 0.23, m11 = 1.0 - 0.078 - 0.23, m12 = 0.078;
-        const double m20 = 0.24342268924547819, m21 = 0.20476744424496821, m22 = 1.0 - m20 - m21;
-        const double bias = 0.0037930732552754493;
-        var negCbrtBias = -Math.Cbrt(bias);
-
-        var rP = planes[0];
-        var gP = planes[1];
-        var bP = planes[2];
-
-        Parallel.For(0, (count + 65535) / 65536, block =>
+        => ForBlocks((count + BlockPixels - 1) / BlockPixels, block =>
         {
-            var start = block * 65536;
-            var end = Math.Min(count, start + 65536);
-            for (var i = start; i < end; i++)
-            {
-                double r = rP[i], g = gP[i], b = bP[i];
-                var l = Math.Cbrt(Math.Max(m00 * r + m01 * g + m02 * b + bias, 0.0)) + negCbrtBias;
-                var m = Math.Cbrt(Math.Max(m10 * r + m11 * g + m12 * b + bias, 0.0)) + negCbrtBias;
-                var s = Math.Cbrt(Math.Max(m20 * r + m21 * g + m22 * b + bias, 0.0)) + negCbrtBias;
-                var x = 0.5 * (l - m);
-                var y = 0.5 * (l + m);
-                rP[i] = (float)(x * 14.0 + 0.42);
-                gP[i] = (float)(y + 0.01);
-                bP[i] = (float)((s - y) + 0.55);
-            }
+            var start = block * BlockPixels;
+            ToXybBlock(planes[0], planes[1], planes[2], start, Math.Min(count, start + BlockPixels));
         });
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ToXybBlock(float[] rP, float[] gP, float[] bP, int start, int end)
+    {
+        var negCbrtBias = -Math.Cbrt(OpsinBias);
+        var lanes = Vector<float>.Count;
+        var i = start;
+
+        if (Vector.IsHardwareAccelerated)
+        {
+            Vector<float> m00 = new((float)M00), m01 = new((float)M01), m02 = new((float)M02);
+            Vector<float> m10 = new((float)M10), m11 = new((float)M11), m12 = new((float)M12);
+            Vector<float> m20 = new((float)M20), m21 = new((float)M21), m22 = new((float)M22);
+            Vector<float> bias = new((float)OpsinBias), offset = new((float)negCbrtBias);
+            Vector<float> half = new(0.5f), seven = new(7f), xOffset = new(0.42f), yOffset = new(0.01f), bOffset = new(0.55f);
+
+            for (; i <= end - lanes; i += lanes)
+            {
+                var r = new Vector<float>(rP, i);
+                var g = new Vector<float>(gP, i);
+                var b = new Vector<float>(bP, i);
+                var l = Cbrt(m00 * r + m01 * g + m02 * b + bias);
+                var m = Cbrt(m10 * r + m11 * g + m12 * b + bias);
+                var s = Cbrt(m20 * r + m21 * g + m22 * b + bias);
+                var y = half * (l + m) + offset;
+                (seven * (l - m) + xOffset).CopyTo(rP, i);
+                (y + yOffset).CopyTo(gP, i);
+                (s + offset - y + bOffset).CopyTo(bP, i);
+            }
+        }
+
+        for (; i < end; i++)
+        {
+            double r = rP[i], g = gP[i], b = bP[i];
+            var l = Math.Cbrt(Math.Max(M00 * r + M01 * g + M02 * b + OpsinBias, 0.0)) + negCbrtBias;
+            var m = Math.Cbrt(Math.Max(M10 * r + M11 * g + M12 * b + OpsinBias, 0.0)) + negCbrtBias;
+            var s = Math.Cbrt(Math.Max(M20 * r + M21 * g + M22 * b + OpsinBias, 0.0)) + negCbrtBias;
+            var x = 0.5 * (l - m);
+            var y = 0.5 * (l + m);
+            rP[i] = (float)(x * 14.0 + 0.42);
+            gP[i] = (float)(y + 0.01);
+            bP[i] = (float)((s - y) + 0.55);
+        }
+    }
+
+    /// <summary>
+    /// Cube root of positive values: dividing the bit pattern by three divides the exponent (within ~5%), then two Halley
+    /// steps, each of which triples the number of correct digits, reach single precision.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<float> Cbrt(Vector<float> value)
+    {
+        var third = Vector.ConvertToInt32(Vector.ConvertToSingle(Vector.AsVectorInt32(value)) * new Vector<float>(1f / 3f));
+        var root = Vector.AsVectorSingle(third + new Vector<int>(709_921_077));
+        for (var step = 0; step < 2; step++)
+        {
+            var cube = root * root * root;
+            root *= (cube + value + value) / (cube + cube + value);
+        }
+
+        return root;
     }
 
     private static float[][] Downsample(float[][] planes, int width, int height, out int newWidth, out int newHeight, bool pooled)
@@ -740,99 +884,171 @@ internal static class Ssimulacra2
         {
             var src = planes[c];
             var dst = result[c];
-            Parallel.For(0, nh, y =>
-            {
-                var y0 = Math.Min(2 * y, height - 1) * width;
-                var y1 = Math.Min(2 * y + 1, height - 1) * width;
-                var row = y * nw;
-                for (var x = 0; x < nw; x++)
-                {
-                    var x0 = Math.Min(2 * x, width - 1);
-                    var x1 = Math.Min(2 * x + 1, width - 1);
-                    dst[row + x] = (src[y0 + x0] + src[y0 + x1] + src[y1 + x0] + src[y1 + x1]) * 0.25f;
-                }
-            });
+            const int rowsPerBlock = 32;
+            ForBlocks((nh + rowsPerBlock - 1) / rowsPerBlock, block =>
+                DownsampleRows(src, dst, width, height, nw, block * rowsPerBlock, Math.Min(nh, (block + 1) * rowsPerBlock)));
         }
 
         return result;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DownsampleRows(float[] src, float[] dst, int width, int height, int nw, int yStart, int yEnd)
+    {
+        for (var y = yStart; y < yEnd; y++)
+        {
+            var top = src.AsSpan(Math.Min(2 * y, height - 1) * width, width);
+            var bottom = src.AsSpan(Math.Min(2 * y + 1, height - 1) * width, width);
+            var row = dst.AsSpan(y * nw, nw);
+            var pairs = width / 2;
+            for (var x = 0; x < pairs; x++)
+            {
+                row[x] = (top[2 * x] + top[2 * x + 1] + bottom[2 * x] + bottom[2 * x + 1]) * 0.25f;
+            }
+
+            if (pairs < nw)
+            {
+                // Odd width: the last column is repeated.
+                row[pairs] = (top[width - 1] + top[width - 1] + bottom[width - 1] + bottom[width - 1]) * 0.25f;
+            }
+        }
+    }
+
     // ---- blur --------------------------------------------------------------------------------------------
 
     private static void BlurProduct(float[] a, float[] b, float[] destination, float[] scratch, int w, int h)
-    {
-        // Blur reads its source fully into scratch before writing destination, so the product can live in destination.
-        var count = w * h;
-        for (var i = 0; i < count; i++)
-        {
-            destination[i] = a[i] * b[i];
-        }
-
-        Blur(destination, destination, scratch, w, h);
-    }
-
-    // Below this the thread hand-off costs more than the blur saves.
-    private const int ParallelBlurPixels = 128 * 1024;
+        => BlurCore(a, b, destination, scratch, w, h);
 
     private static void Blur(float[] source, float[] destination, float[] scratch, int w, int h)
+        => BlurCore(source, null, destination, scratch, w, h);
+
+    // Below this the thread hand-off costs more than the blur saves.
+    private const int ParallelBlurPixels = 64 * 1024;
+
+    // Blurs `source`, or the product source * factor when a factor is given.
+    private static void BlurCore(float[] source, float[]? factor, float[] destination, float[] scratch, int w, int h)
     {
         if ((long)w * h >= ParallelBlurPixels)
         {
             const int rowsPerBlock = 32;
             var blocks = (h + rowsPerBlock - 1) / rowsPerBlock;
-            Parallel.For(0, blocks, block => BlurHorizontal(source, scratch, w, block * rowsPerBlock, Math.Min(h, (block + 1) * rowsPerBlock)));
+            Parallel.For(0, blocks, block => BlurHorizontal(source, factor, scratch, w, block * rowsPerBlock, Math.Min(h, (block + 1) * rowsPerBlock)));
             Parallel.For(0, blocks, block => BlurVertical(scratch, destination, w, h, block * rowsPerBlock, Math.Min(h, (block + 1) * rowsPerBlock)));
             return;
         }
 
-        BlurHorizontal(source, scratch, w, 0, h);
+        BlurHorizontal(source, factor, scratch, w, 0, h);
         BlurVertical(scratch, destination, w, h, 0, h);
     }
 
     // Horizontal pass (zero padded) over rows [yStart, yEnd).
-    private static void BlurHorizontal(float[] source, float[] scratch, int w, int yStart, int yEnd)
+    private static void BlurHorizontal(float[] source, float[]? factor, float[] scratch, int w, int yStart, int yEnd)
     {
-        var k = Kernel;
-        var r = KernelRadius;
+        // The row to filter sits between zeros, so every column uses the same nine taps.
+        var padded = ArrayPool<float>.Shared.Rent(w + 2 * KernelRadius);
+        try
+        {
+            BlurHorizontalRows(source, factor, scratch, padded, w, yStart, yEnd);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(padded);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void BlurHorizontalRows(float[] source, float[]? factor, float[] scratch, float[] padded, int w, int yStart, int yEnd)
+    {
+        const int r = KernelRadius;
+        var lanes = Vector<float>.Count;
+        // The kernel is symmetric, so equidistant taps share a multiplication.
+        float k0 = Kernel[r], k1 = Kernel[r + 1], k2 = Kernel[r + 2], k3 = Kernel[r + 3], k4 = Kernel[r + 4];
+        Vector<float> v0 = new(k0), v1 = new(k1), v2 = new(k2), v3 = new(k3), v4 = new(k4);
+        Array.Clear(padded, 0, r);
+        Array.Clear(padded, r + w, r);
+
         for (var y = yStart; y < yEnd; y++)
         {
             var row = y * w;
-            for (var x = 0; x < w; x++)
+            if (factor is null)
             {
-                float sum = 0;
-                var from = Math.Max(0, x - r);
-                var to = Math.Min(w - 1, x + r);
-                for (var xx = from; xx <= to; xx++)
+                Array.Copy(source, row, padded, r, w);
+            }
+            else
+            {
+                var i = 0;
+                for (; i <= w - lanes; i += lanes)
                 {
-                    sum += k[xx - x + r] * source[row + xx];
+                    (new Vector<float>(source, row + i) * new Vector<float>(factor, row + i)).CopyTo(padded, r + i);
                 }
 
-                scratch[row + x] = sum;
+                for (; i < w; i++)
+                {
+                    padded[r + i] = source[row + i] * factor[row + i];
+                }
+            }
+
+            var x = 0;
+            for (; x <= w - lanes; x += lanes)
+            {
+                var c = x + r;
+                var sum = v0 * new Vector<float>(padded, c)
+                    + v1 * (new Vector<float>(padded, c - 1) + new Vector<float>(padded, c + 1))
+                    + v2 * (new Vector<float>(padded, c - 2) + new Vector<float>(padded, c + 2))
+                    + v3 * (new Vector<float>(padded, c - 3) + new Vector<float>(padded, c + 3))
+                    + v4 * (new Vector<float>(padded, c - 4) + new Vector<float>(padded, c + 4));
+                sum.CopyTo(scratch, row + x);
+            }
+
+            for (; x < w; x++)
+            {
+                var c = x + r;
+                scratch[row + x] = k0 * padded[c]
+                    + k1 * (padded[c - 1] + padded[c + 1])
+                    + k2 * (padded[c - 2] + padded[c + 2])
+                    + k3 * (padded[c - 3] + padded[c + 3])
+                    + k4 * (padded[c - 4] + padded[c + 4]);
             }
         }
     }
 
-    // Vertical pass, row-vectorised, writing rows [yStart, yEnd) of the destination.
+    // Vertical pass, row-vectorised, writing rows [yStart, yEnd) of the destination. Rows outside the image count as zero.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void BlurVertical(float[] scratch, float[] destination, int w, int h, int yStart, int yEnd)
     {
         var k = Kernel;
-        var r = KernelRadius;
+        const int r = KernelRadius;
         var lanes = Vector<float>.Count;
+        Vector<float> v0 = new(k[r]), v1 = new(k[r + 1]), v2 = new(k[r + 2]), v3 = new(k[r + 3]), v4 = new(k[r + 4]);
         for (var y = yStart; y < yEnd; y++)
         {
             var from = Math.Max(0, y - r);
             var to = Math.Min(h - 1, y + r);
+            var interior = y >= r && y < h - r;
             var outRow = y * w;
             var x = 0;
             for (; x <= w - lanes; x += lanes)
             {
-                var acc = Vector<float>.Zero;
-                for (var yy = from; yy <= to; yy++)
+                Vector<float> acc;
+                var c = outRow + x;
+                if (interior)
                 {
-                    acc += k[yy - y + r] * new Vector<float>(scratch, yy * w + x);
+                    acc = v0 * new Vector<float>(scratch, c)
+                        + v1 * (new Vector<float>(scratch, c - w) + new Vector<float>(scratch, c + w))
+                        + v2 * (new Vector<float>(scratch, c - 2 * w) + new Vector<float>(scratch, c + 2 * w))
+                        + v3 * (new Vector<float>(scratch, c - 3 * w) + new Vector<float>(scratch, c + 3 * w))
+                        + v4 * (new Vector<float>(scratch, c - 4 * w) + new Vector<float>(scratch, c + 4 * w));
+                }
+                else
+                {
+                    acc = Vector<float>.Zero;
+                    for (var yy = from; yy <= to; yy++)
+                    {
+                        acc += k[yy - y + r] * new Vector<float>(scratch, yy * w + x);
+                    }
                 }
 
-                acc.CopyTo(destination, outRow + x);
+                acc.CopyTo(destination, c);
             }
 
             for (; x < w; x++)

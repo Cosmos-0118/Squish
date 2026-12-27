@@ -18,8 +18,8 @@ public sealed class Ssimulacra2LargeImageTests
     {
         var (reference, distorted) = Pair();
 
-        // Recorded from the previous implementation (fresh float[] per channel per scale, sequential blur).
-        Assert.Equal(PinnedScore, Ssimulacra2.Compute(reference, distorted, Width, Height, 3), 3);
+        // Recorded from the original implementation (double-precision colour conversion and accumulation, sequential blur).
+        Assert.Equal(PinnedScore, Ssimulacra2.Compute(reference, distorted, Width, Height, 3), 2);
     }
 
     [Fact]

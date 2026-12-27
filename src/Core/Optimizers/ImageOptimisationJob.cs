@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Squish.Core.Imaging;
@@ -25,6 +26,15 @@ internal sealed class ImageOptimisationJob : IDisposable
     private const int SearchIterations = 7;
     private const int VerificationRetries = 3;
 
+    // A quality whose score is this close above the target is close enough (see LossySearch).
+    private const double SearchTolerance = 0.6;
+
+    // Lossless JPEG recompression saves up to about a fifth. A lossy result below this share of the original has already won.
+    private const double LosslessJpegHopelessRatio = 0.6;
+
+    // Zopfli takes seconds per megapixel to save about 3%, so only icon-sized pictures get it.
+    private const long ZopfliMaxPixels = 100_000;
+
     private readonly OptimisationRequest _request;
     private readonly ImageOptimiserOptions _options;
     private readonly OptimiserExecutionContext _context;
@@ -37,6 +47,7 @@ internal sealed class ImageOptimisationJob : IDisposable
     private readonly bool _forceFull;
     private readonly double _targetScore;
     private readonly FilePath _source;
+    private readonly SourceStamp _sourceStamp;
     private readonly long _originalSize;
     private readonly List<string> _notes = new();
 
@@ -47,7 +58,8 @@ internal sealed class ImageOptimisationJob : IDisposable
         _context = context;
         _token = token;
         _source = request.SourcePath;
-        _originalSize = SafeSize(_source);
+        _sourceStamp = SourceStamp.Take(_source);
+        _originalSize = _sourceStamp.Length;
         _aggressive = OptimisationMetadata.GetFlag(request.Metadata, OptimisationMetadata.ImageAggressive);
         _forceFull = OptimisationMetadata.GetFlag(request.Metadata, OptimisationMetadata.ImageForceFullOptimisation);
         _targetScore = _aggressive ? options.PerceptualGuard.AggressiveMinimumScore : options.PerceptualGuard.MinimumScore;
@@ -55,6 +67,9 @@ internal sealed class ImageOptimisationJob : IDisposable
     }
 
     public void Dispose() => _temp.Dispose();
+
+    /// <summary>The quality JPEG searches usually end at for this target: about q58 at 68 and q70 at 74.</summary>
+    private int JpegQualityHint => (int)Math.Round(58 + (_targetScore - 68) * 2);
 
     private bool GuardEnabled => _options.PerceptualGuard.Enabled;
 
@@ -123,6 +138,12 @@ internal sealed class ImageOptimisationJob : IDisposable
                 _context.ReportProgress(95, "No size improvement; keeping original");
                 return new OptimisationResult(_request.RequestId, OptimisationStatus.Succeeded, _source, kept, elapsed);
             }
+        }
+
+        if (!_sourceStamp.Matches(_source))
+        {
+            _context.ReportProgress(100, SourceStamp.ChangedMessage);
+            return new OptimisationResult(_request.RequestId, OptimisationStatus.Succeeded, _source, SourceStamp.ChangedMessage, elapsed);
         }
 
         var plan = OptimisedOutputPlanner.Plan(_source, best.Extension, _request.Metadata, BuildOutputPath);
@@ -221,11 +242,13 @@ internal sealed class ImageOptimisationJob : IDisposable
 
         // jpegtran runs in its own process, so the lossless pass overlaps the lossy search. Only the marker flag is
         // handed over so the whole source file is not kept rooted for the duration of the pass.
+        using var losslessStop = CancellationTokenSource.CreateLinkedTokenSource(_token);
         var losslessTask = downscale
             ? Task.FromResult<ImageCandidate?>(null)
-            : LosslessJpegAsync(hasSquishMarker, blobs, orientation);
+            : LosslessJpegAsync(hasSquishMarker, blobs, orientation, losslessStop.Token);
 
         _context.ReportProgress(30, "Searching lowest visually-lossless quality");
+        ImageCandidate? lossless = null;
         ImageCandidate? lossy = null;
         try
         {
@@ -237,6 +260,11 @@ internal sealed class ImageOptimisationJob : IDisposable
             else
             {
                 lossy = await LossyJpegFromSourceAsync(probe, blobs, downscale).ConfigureAwait(false);
+                if (lossy is not null && lossy.Size < _originalSize * LosslessJpegHopelessRatio)
+                {
+                    // A huge photo keeps jpegtran busy for seconds after the search is done; do not wait for a file that cannot win.
+                    await losslessStop.CancelAsync().ConfigureAwait(false);
+                }
             }
         }
         catch (Exception ex) when (ex is MagickException or NotSupportedException or InvalidDataException)
@@ -246,15 +274,22 @@ internal sealed class ImageOptimisationJob : IDisposable
         finally
         {
             // Observe the lossless pass on every path, including cancellation.
-            await losslessTask.ConfigureAwait(false);
+            try
+            {
+                lossless = await losslessTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!_token.IsCancellationRequested)
+            {
+                // stopped above: the lossy result already won
+            }
         }
 
-        return PickBest(await losslessTask.ConfigureAwait(false), lossy);
+        return PickBest(lossless, lossy);
     }
 
-    private async Task<ImageCandidate?> LosslessJpegAsync(bool sourceHasSquishMarker, MetadataBlobs blobs, int orientation)
+    private async Task<ImageCandidate?> LosslessJpegAsync(bool sourceHasSquishMarker, MetadataBlobs blobs, int orientation, CancellationToken token)
     {
-        var recompressed = await _encoders.RecompressJpegLosslessAsync(_source, _token).ConfigureAwait(false);
+        var recompressed = await _encoders.RecompressJpegLosslessAsync(_source, token).ConfigureAwait(false);
         if (recompressed is null)
         {
             return null;
@@ -373,56 +408,32 @@ internal sealed class ImageOptimisationJob : IDisposable
         using var ppmCache = _encoders.CreatePpmStagingCache();
 
         // Every chroma layout is tried with each JPEG encoder; the smallest file that passes wins.
-        var entries = new List<(ChromaSubsampling Chroma, string Encoder, Task<EncodedCandidate?> Search)>();
+        var tracks = new List<JpegTrack>();
         foreach (var chroma in chromas)
         {
             var layout = chroma;
-            entries.Add((layout, mozjpeg ? "mozjpeg" : "built-in encoder", SearchLossyAsync(reference, perceptual, lowest, highest,
-                (image, quality, token) => _encoders.EncodeJpegAsync(image, quality, layout, token, ppmCache), verification: verification)));
+            tracks.Add(new JpegTrack(layout, mozjpeg ? "mozjpeg" : "built-in encoder",
+                (image, quality, token) => _encoders.EncodeJpegAsync(image, quality, layout, token, ppmCache)));
             if (_encoders.HasJpegli)
             {
-                entries.Add((layout, "jpegli", SearchLossyAsync(reference, perceptual, lowest, highest,
-                    (image, quality, token) => _encoders.EncodeJpegliAsync(image, quality, layout, token, ppmCache), verification: verification)));
+                tracks.Add(new JpegTrack(layout, "jpegli",
+                    (image, quality, token) => _encoders.EncodeJpegliAsync(image, quality, layout, token, ppmCache)));
             }
         }
 
+        EncodedCandidate? best;
+        ChromaSubsampling bestChroma;
         try
         {
-            // WhenAll completes only once every search has, so nothing is still scoring when the references go.
-            await Task.WhenAll(entries.Select(e => e.Search)).ConfigureAwait(false);
+            (best, bestChroma) = verification is null
+                ? await SearchWholeImageTracksAsync(reference, perceptual, tracks, lowest, highest).ConfigureAwait(false)
+                : await SearchSampledTracksAsync(reference, perceptual, verification, tracks, lowest, highest).ConfigureAwait(false);
         }
         finally
         {
             if (ownsVerification)
             {
                 verification!.Dispose();
-            }
-        }
-
-        EncodedCandidate? best = null;
-        var bestChroma = chromas[0];
-        for (var i = 0; i < entries.Count; i++)
-        {
-            var chroma = entries[i].Chroma;
-            var candidate = entries[i].Search.Result is { } found ? found with { Encoder = entries[i].Encoder } : null;
-            if (candidate is null)
-            {
-                continue;
-            }
-
-            if (best is null || SafeSize(candidate.File) < SafeSize(best.File))
-            {
-                if (best is not null)
-                {
-                    _temp.Release(best.File);
-                }
-
-                best = candidate;
-                bestChroma = chroma;
-            }
-            else
-            {
-                _temp.Release(candidate.File);
             }
         }
 
@@ -437,6 +448,130 @@ internal sealed class ImageOptimisationJob : IDisposable
         }
 
         return best;
+    }
+
+    /// <summary>One JPEG encoder and chroma layout, and what its search on the sampled tiles has found so far.</summary>
+    private sealed class JpegTrack(ChromaSubsampling chroma, string encoder, Func<RasterImage, int, CancellationToken, Task<FilePath?>> encode)
+    {
+        public ChromaSubsampling Chroma { get; } = chroma;
+
+        public string Encoder { get; } = encoder;
+
+        public Func<RasterImage, int, CancellationToken, Task<FilePath?>> Encode { get; } = encode;
+
+        /// <summary>Score (null when the encode failed) and size of the sample mosaic at every quality tried.</summary>
+        public Dictionary<int, (double? Score, long Size)> Probed { get; } = new();
+
+        /// <summary>The quality to encode the full frame at; null once this track is out of the race.</summary>
+        public int? Quality { get; set; }
+
+        public int Attempts { get; set; }
+
+        /// <summary>What the sample costs at <see cref="Quality"/>: ranks the tracks by the size of the file they would produce.</summary>
+        public long PredictedSize => Quality is { } quality && Probed.TryGetValue(quality, out var probe) ? probe.Size : long.MaxValue;
+    }
+
+    /// <summary>Small pictures: every probe is the whole picture, so each track's search already ends with a finished file.</summary>
+    private async Task<(EncodedCandidate? Best, ChromaSubsampling Chroma)> SearchWholeImageTracksAsync(RasterImage reference, PerceptualReference perceptual, List<JpegTrack> tracks, int lowest, int highest)
+    {
+        // WhenAll completes only once every search has, so nothing is still scoring when the references go.
+        var results = await Task.WhenAll(tracks.Select(track => SearchLossyAsync(reference, perceptual, lowest, highest, track.Encode, startHint: JpegQualityHint))).ConfigureAwait(false);
+
+        EncodedCandidate? best = null;
+        var chroma = tracks[0].Chroma;
+        for (var i = 0; i < results.Length; i++)
+        {
+            if (results[i] is not { } candidate)
+            {
+                continue;
+            }
+
+            if (best is null || SafeSize(candidate.File) < SafeSize(best.File))
+            {
+                if (best is not null)
+                {
+                    _temp.Release(best.File);
+                }
+
+                best = candidate with { Encoder = tracks[i].Encoder };
+                chroma = tracks[i].Chroma;
+            }
+            else
+            {
+                _temp.Release(candidate.File);
+            }
+        }
+
+        return (best, chroma);
+    }
+
+    /// <summary>
+    /// Large pictures: the tracks race on the sample mosaic, whose size ranks them reliably, and only the front-runner is
+    /// encoded and judged at full size. A track that fails there is corrected on the mosaic and goes back into the ranking, so
+    /// a full-size encode is only ever paid for the file most likely to ship instead of for every track.
+    /// </summary>
+    private async Task<(EncodedCandidate? Best, ChromaSubsampling Chroma)> SearchSampledTracksAsync(RasterImage reference, PerceptualReference perceptual, Verification verification, List<JpegTrack> tracks, int lowest, int highest)
+    {
+        async Task<double?> ProbeAsync(JpegTrack track, int quality, CancellationToken token)
+        {
+            if (track.Probed.TryGetValue(quality, out var known))
+            {
+                return known.Score;
+            }
+
+            double? score = null;
+            long size = 0;
+            var file = await track.Encode(perceptual.Mosaic, quality, token).ConfigureAwait(false);
+            if (file is not null)
+            {
+                try
+                {
+                    size = SafeSize(file.Value);
+                    using var decoded = ImageIO.DecodeToRaster(file.Value.Value, pooled: true);
+                    score = perceptual.ScoreMosaic(decoded, token);
+                }
+                finally
+                {
+                    _temp.Release(file.Value);
+                }
+            }
+
+            track.Probed[quality] = (score, size);
+            return score;
+        }
+
+        await Task.WhenAll(tracks.Select(async track =>
+            track.Quality = await LossySearch.FindLowestPassingAsync(lowest, highest, _targetScore, (quality, token) => ProbeAsync(track, quality, token), SearchIterations, _token, JpegQualityHint, SearchTolerance).ConfigureAwait(false))).ConfigureAwait(false);
+
+        while (tracks.Where(t => t.Quality is not null).MinBy(t => t.PredictedSize) is { } track)
+        {
+            _token.ThrowIfCancellationRequested();
+            var quality = track.Quality!.Value;
+            var (file, score) = await verification.EncodeAndScoreAsync(() => track.Encode(reference, quality, _token), _token).ConfigureAwait(false);
+            if (file is not null && score >= _targetScore)
+            {
+                return (new EncodedCandidate(file.Value, quality, score) { Encoder = track.Encoder }, track.Chroma);
+            }
+
+            track.Quality = null;
+            if (file is null)
+            {
+                continue;
+            }
+
+            _temp.Release(file.Value);
+            if (quality >= highest || ++track.Attempts >= VerificationRetries)
+            {
+                continue;
+            }
+
+            // The probe was too generous by (probe score - real score) at this quality. Search the cheap probe again
+            // against a target raised by that bias instead of blindly stepping up full-size encodes.
+            var bias = track.Probed.TryGetValue(quality, out var probe) && probe.Score is { } p ? Math.Max(0, p - score) : 0;
+            track.Quality = await LossySearch.FindLowestPassingAsync(quality + 1, highest, _targetScore + bias + 0.5, (q, token) => ProbeAsync(track, q, token), SearchIterations, _token, quality + Math.Max(2, (int)Math.Ceiling(bias)), SearchTolerance).ConfigureAwait(false) ?? highest;
+        }
+
+        return (null, tracks[0].Chroma);
     }
 
     private async Task<ImageCandidate> WithJpegMetadataAsync(EncodedCandidate encoded, MetadataBlobs metadata, string description)
@@ -564,19 +699,20 @@ internal sealed class ImageOptimisationJob : IDisposable
         }
     }
 
+    private static int OxipngLevel(long pixels) => pixels switch
+    {
+        <= 500_000 => 4,
+        <= 8_000_000 => 2,
+        _ => 1
+    };
+
     private async Task<ImageCandidate?> LosslessPngAsync(FilePath input, long pixels, string strip, string description)
     {
         _context.ReportProgress(15, "Recompressing PNG");
-        // Higher presets add more filter/deflate trials: worth 1-3% on screenshots while they stay around a second.
-        var level = pixels switch
-        {
-            <= 2_000_000 => 6,
-            <= 8_000_000 => 4,
-            _ => 1
-        };
-
-        // Zopfli squeezes a few more percent but is an order of magnitude slower: aggressive mode and small images only.
-        var zopfli = _aggressive && pixels <= 1_000_000;
+        // Presets above 2 try more filter and deflate settings: on screenshots 4 and 6 take 2x and 4x the time of 2 to save
+        // another 1.7% and 2.3%, and the lossless file rarely is the one that ships. Small pictures get 4: it is instant there.
+        var level = OxipngLevel(pixels);
+        var zopfli = _aggressive && pixels <= ZopfliMaxPixels;
         var output = await _encoders.OptimisePngLosslessAsync(input, level, zopfli, strip, _token).ConfigureAwait(false);
         if (output is null)
         {
@@ -595,6 +731,9 @@ internal sealed class ImageOptimisationJob : IDisposable
         return await LosslessPngAsync(staging, (long)decoded.Image.Width * decoded.Image.Height, strip, description).ConfigureAwait(false);
     }
 
+    // The uncapped palette (the best any palette gets) down to a strong reduction.
+    private static readonly int[] PaletteCaps = [100, 85, 75, 65, 50];
+
     private async Task<ImageCandidate?> QuantisedPngAsync(RasterImage reference, string strip, SharedFullCoverage? sharedCoverage = null)
     {
         _context.ReportProgress(45, "Trying 256-colour palette");
@@ -605,75 +744,46 @@ internal sealed class ImageOptimisationJob : IDisposable
         var scoring = GuardEnabled ? ownedScoring ?? sharedCoverage!.Get() : null;
         var staging = _encoders.WritePngStaging(reference);
 
+        // pngquant's 0-100 cap is not perceptual, so it is searched with our metric: lower caps let it drop colours for much
+        // smaller files. All caps are quantised side by side (pngquant is single-threaded) and judged from the smallest file up:
+        // the first that passes is the smallest that passes, and the larger ones are never decoded or scored. Dithering is off:
+        // on screenshots it scored no better and its noise made the files 10-30% larger.
+        async Task<(int Cap, FilePath? File)> QuantiseAsync(int cap, bool dither)
+            => (cap, await _encoders.QuantisePngAsync(staging, 0, cap, speed: 4, _token, dither).ConfigureAwait(false));
+
+        var quantised = await Task.WhenAll(PaletteCaps.Select(cap => QuantiseAsync(cap, dither: false))).ConfigureAwait(false);
+
         FilePath? bestFile = null;
         double? bestScore = null;
         var bestQuality = 0;
-
-        // pngquant runs side by side (cheap external processes), but decoding + scoring a candidate holds the whole
-        // frame and a scoring workspace, so those take turns (the Verification's gate).
-
-        // Quantises at a pngquant quality cap; the file comes back only when it meets the target.
-        async Task<(int Quality, FilePath? File, double? Score)> ProbeAsync(int quality)
+        async Task JudgeAsync(IEnumerable<(int Cap, FilePath? File)> candidates)
         {
-            var quantised = await _encoders.QuantisePngAsync(staging, 0, quality, speed: 3, _token).ConfigureAwait(false);
-            if (quantised is null)
+            var failedCap = 0;
+            foreach (var (cap, file) in candidates.Where(q => q.File is not null).OrderBy(q => SafeSize(q.File!.Value)))
             {
-                return (quality, null, null);
-            }
-
-            if (scoring is null)
-            {
-                return (quality, quantised, null);
-            }
-
-            var score = await scoring.ScoreAsync(quantised.Value.Value, _token).ConfigureAwait(false);
-            if (score < _targetScore)
-            {
-                _temp.Release(quantised.Value);
-                return (quality, null, score);
-            }
-
-            return (quality, quantised, score);
-        }
-
-        // Runs a round of caps side by side (pngquant is single-threaded and mostly I/O) and keeps the smallest passing
-        // file. Size is not monotonic in the cap: a lower cap drops colours but can dither more, and dither noise
-        // deflates worse (a UI screenshot came out 19 KB at q37 against 12 KB at q51).
-        async Task<bool[]> RoundAsync(int[] caps)
-        {
-            _token.ThrowIfCancellationRequested();
-            var results = await Task.WhenAll(caps.Select(ProbeAsync)).ConfigureAwait(false);
-            foreach (var result in results.Where(r => r.File is not null).OrderBy(r => r.Quality))
-            {
-                if (bestFile is null || SafeSize(result.File!.Value) < SafeSize(bestFile.Value))
+                // Quality is monotonic in the cap: below one that missed the target, nothing can pass.
+                if (bestFile is null && cap > failedCap)
                 {
-                    if (bestFile is not null)
+                    _token.ThrowIfCancellationRequested();
+                    double? score = scoring is null ? null : await scoring.ScoreAsync(file!.Value.Value, _token).ConfigureAwait(false);
+                    if (score is null || score >= _targetScore)
                     {
-                        _temp.Release(bestFile.Value);
+                        (bestFile, bestScore, bestQuality) = (file, score, cap);
+                        continue;
                     }
 
-                    (bestQuality, bestFile, bestScore) = result;
+                    failedCap = cap;
                 }
-                else
-                {
-                    _temp.Release(result.File!.Value);
-                }
-            }
 
-            return results.Select(r => r.File is not null).ToArray();
+                _temp.Release(file!.Value);
+            }
         }
 
-        // pngquant's 0-100 cap is not perceptual, so it is searched with our metric: lower caps let it drop colours and
-        // dithering for much smaller files. Round one pairs the uncapped palette - the best any palette gets, so a miss
-        // there (photos, gradients) settles it - with a mid cap; round two refines inside the bracket that leaves.
-        const int lowestCap = 30;
-        const int midCap = 65;
-        var first = await RoundAsync([100, midCap]).ConfigureAwait(false);
-        if (first[0])
+        await JudgeAsync(quantised).ConfigureAwait(false);
+        if (bestFile is null)
         {
-            var (low, high) = first[1] ? (lowestCap, midCap) : (midCap, 100);
-            var refine = Enumerable.Range(1, 4).Select(i => low + (high - low) * i / 5).Distinct().ToArray();
-            await RoundAsync(refine).ConfigureAwait(false);
+            // Smooth gradients band without dithering; the full palette with it is the best a palette can do.
+            await JudgeAsync([await QuantiseAsync(100, dither: true).ConfigureAwait(false)]).ConfigureAwait(false);
         }
 
         if (bestFile is null)
@@ -682,9 +792,10 @@ internal sealed class ImageOptimisationJob : IDisposable
             return null;
         }
 
-        // Palette PNGs deflate well with a deeper search; Zopfli only where LosslessPngAsync would also use it.
-        var polishLevel = reference.PixelCount <= 2_000_000 ? 4 : 3;
-        var polishZopfli = _aggressive && reference.PixelCount <= 1_000_000;
+        // The source pass's preset is right here too: preset 4 takes twice as long as 2 for 1% on palette files, and Zopfli 20x
+        // as long for 3%.
+        var polishLevel = OxipngLevel(reference.PixelCount);
+        var polishZopfli = _aggressive && reference.PixelCount <= ZopfliMaxPixels;
         var polished = await _encoders.OptimisePngLosslessAsync(bestFile.Value, polishLevel, polishZopfli, strip, _token).ConfigureAwait(false);
         var final = polished ?? bestFile.Value;
         return new ImageCandidate(final, "png", $"Quantised PNG palette (pngquant q{bestQuality})", SafeSize(final), true, bestScore);
@@ -911,7 +1022,10 @@ internal sealed class ImageOptimisationJob : IDisposable
     private async Task<ImageCandidate?> OptimiseGifAsync(ImageProbe probe)
     {
         _context.ReportProgress(20, "Optimising GIF frames");
-        var lossless = await _encoders.OptimiseGifAsync(_source, lossy: 0, _token).ConfigureAwait(false);
+        var losslessTask = _encoders.OptimiseGifAsync(_source, lossy: 0, _token);
+        var searchTask = _encoders.HasGifsicle && GuardEnabled ? SearchGifLossyAsync(probe) : Task.FromResult<ImageCandidate?>(null);
+        await Task.WhenAll(losslessTask, searchTask).ConfigureAwait(false);
+        var lossless = losslessTask.Result;
         ImageCandidate? best = lossless is null
             ? null
             : new ImageCandidate(lossless.Value, "gif", $"Optimised GIF ({(_encoders.HasGifsicle ? "gifsicle" : "built-in")})", SafeSize(lossless.Value), false, null);
@@ -921,7 +1035,7 @@ internal sealed class ImageOptimisationJob : IDisposable
             ImageCandidate? lossy = null;
             if (GuardEnabled)
             {
-                lossy = await SearchGifLossyAsync(probe).ConfigureAwait(false);
+                lossy = searchTask.Result;
             }
             else if (_aggressive)
             {
@@ -977,33 +1091,62 @@ internal sealed class ImageOptimisationJob : IDisposable
     private async Task<ImageCandidate?> BisectGifLossyAsync(List<(long StartTicks, PerceptualReference Reference)> references)
     {
         ImageCandidate? best = null;
+        using var scoringGate = new SemaphoreSlim(1, 1);
+
+        // gifsicle is single-threaded and scores are cheap, so each round tries levels that split the open range in four.
+        async Task<(int Index, FilePath? File, double Score)> ProbeAsync(int index)
+        {
+            var file = await _encoders.OptimiseGifAsync(_source, GifLossyLevels[index], _token).ConfigureAwait(false);
+            if (file is null)
+            {
+                return (index, null, double.NegativeInfinity);
+            }
+
+            await scoringGate.WaitAsync(_token).ConfigureAwait(false);
+            try
+            {
+                return (index, file, await Task.Run(() => ScoreGifSamples(references, file.Value), _token).ConfigureAwait(false));
+            }
+            finally
+            {
+                scoringGate.Release();
+            }
+        }
+
         var low = 0;
         var high = GifLossyLevels.Length - 1;
         while (low <= high)
         {
             _token.ThrowIfCancellationRequested();
-            var mid = (low + high) / 2;
-            var level = GifLossyLevels[mid];
-            var file = await _encoders.OptimiseGifAsync(_source, level, _token).ConfigureAwait(false);
-            var score = file is null ? double.NegativeInfinity : await Task.Run(() => ScoreGifSamples(references, file.Value), _token).ConfigureAwait(false);
-            if (file is not null && score >= _targetScore)
+            var span = high - low + 1;
+            var round = Enumerable.Range(1, 3).Select(i => low + span * i / 4).Append(low).Where(i => i <= high).Distinct().Order().TakeLast(3).ToArray();
+            var results = await Task.WhenAll(round.Select(ProbeAsync)).ConfigureAwait(false);
+            foreach (var (index, file, score) in results)
             {
-                if (best is not null)
+                if (index > high)
                 {
-                    _temp.Release(best.File);
+                    // a milder level of this round already missed the target
+                }
+                else if (file is not null && score >= _targetScore)
+                {
+                    if (best is not null)
+                    {
+                        _temp.Release(best.File);
+                    }
+
+                    best = new ImageCandidate(file.Value, "gif", $"Lossy GIF (gifsicle --lossy={GifLossyLevels[index]})", SafeSize(file.Value), true, score);
+                    low = index + 1;
+                    continue;
+                }
+                else
+                {
+                    high = index - 1;
                 }
 
-                best = new ImageCandidate(file.Value, "gif", $"Lossy GIF (gifsicle --lossy={level})", SafeSize(file.Value), true, score);
-                low = mid + 1;
-            }
-            else
-            {
                 if (file is not null)
                 {
                     _temp.Release(file.Value);
                 }
-
-                high = mid - 1;
             }
         }
 
@@ -1161,7 +1304,8 @@ internal sealed class ImageOptimisationJob : IDisposable
         int highest,
         Func<RasterImage, int, CancellationToken, Task<FilePath?>> encode,
         int iterations = SearchIterations,
-        Verification? verification = null)
+        Verification? verification = null,
+        int? startHint = null)
     {
         var useMosaic = !perceptual.IsWholeImage;
         // The mosaic belongs to the reference and is built once for all the searches that share it.
@@ -1218,7 +1362,7 @@ internal sealed class ImageOptimisationJob : IDisposable
             return score;
         }
 
-        var found = await LossySearch.FindLowestPassingAsync(lowest, highest, _targetScore, EvaluateCached, iterations, _token).ConfigureAwait(false);
+        var found = await LossySearch.FindLowestPassingAsync(lowest, highest, _targetScore, EvaluateCached, iterations, _token, startHint, SearchTolerance).ConfigureAwait(false);
         if (found is null)
         {
             if (passing is not null)
@@ -1276,7 +1420,7 @@ internal sealed class ImageOptimisationJob : IDisposable
                 // The probe was too generous by (probe score - real score) at this quality. Search the cheap probe again
                 // against a target raised by that bias instead of blindly stepping up full-size encodes.
                 var bias = probed.TryGetValue(quality, out var probeScore) && probeScore is double p ? Math.Max(0, p - score) : 0;
-                var corrected = await LossySearch.FindLowestPassingAsync(quality + 1, highest, _targetScore + bias + 0.5, EvaluateCached, iterations, _token).ConfigureAwait(false);
+                var corrected = await LossySearch.FindLowestPassingAsync(quality + 1, highest, _targetScore + bias + 0.5, EvaluateCached, iterations, _token, quality + Math.Max(2, (int)Math.Ceiling(bias)), SearchTolerance).ConfigureAwait(false);
                 quality = corrected ?? highest;
             }
 
