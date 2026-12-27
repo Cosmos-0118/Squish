@@ -141,7 +141,7 @@
   "settings.optimisation.videoPreset.subtitle": "Choose how videos are encoded. GPU presets encode on your graphics card: they finish faster, but files come out larger than Auto.",
   "settings.optimisation.videoPreset.recommended": "Recommended",
   "settings.optimisation.videoPreset.auto.title": "Auto",
-  "settings.optimisation.videoPreset.auto.description": "Smallest files at the same quality. Uses AV1 (SVT-AV1) when available and picks an encoder for each video.",
+  "settings.optimisation.videoPreset.auto.description": "Balances speed and file size. Uses AV1 when available and picks the CPU or the GPU for each video.",
   "settings.optimisation.videoPreset.cpu.title": "Compatible",
   "settings.optimisation.videoPreset.cpu.description": "Software H.264 and HEVC that play on almost every device and app. Files are larger than Auto.",
   "settings.optimisation.videoPreset.gpuQuality.title": "GPU · Quality",
