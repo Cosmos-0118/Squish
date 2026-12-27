@@ -330,11 +330,11 @@ public static class VideoHardwareDetector
             var resolved = ToolLocator.ResolveOnPath(ffmpegPath) ?? ffmpegPath;
             var info = new FileInfo(resolved);
             var timestamp = info.Exists ? info.LastWriteTimeUtc.Ticks : 0L;
-            return $"v2|{resolved}|{timestamp}|{gpus}";
+            return $"v3|{resolved}|{timestamp}|{gpus}";
         }
         catch
         {
-            return $"v2|{ffmpegPath}|{gpus}";
+            return $"v3|{ffmpegPath}|{gpus}";
         }
     }
 
@@ -428,11 +428,11 @@ internal static class GpuAdapters
     }
 
     /// <summary>
-    /// Newest AV1 encoder silicon: NVIDIA Blackwell (RTX 50, RTX PRO; 9th-gen NVENC) and Intel Xe2 (Arc B-series, Lunar
-    /// Lake). Only consulted once a real AV1 encode has succeeded, so a name match can never enable an encoder the
+    /// Newest AV1 encoder silicon: NVIDIA Blackwell (RTX 50, RTX PRO; 9th-gen NVENC), Intel Xe2 (Arc B-series, Lunar
+    /// Lake) and AMD RDNA 4 (RX 9000; level with SVT-AV1 preset 8 on game footage at more than twice its speed). Only consulted once a real AV1 encode has succeeded, so a name match can never enable an encoder the
     /// hardware lacks.
     /// </summary>
     public static bool IsFlagshipAv1(IReadOnlyList<string> adapterNames)
         => adapterNames.Any(name =>
-            System.Text.RegularExpressions.Regex.IsMatch(name, @"\bRTX\s*5\d{3}\b|\bRTX\s*PRO\s*[2-6]\d{3}\b|\bArc\W*(TM\W*)?(Pro\s*)?B\d{2,3}\b|Lunar Lake", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+            System.Text.RegularExpressions.Regex.IsMatch(name, @"\bRTX\s*5\d{3}\b|\bRTX\s*PRO\s*[2-6]\d{3}\b|\bArc\W*(TM\W*)?(Pro\s*)?B\d{2,3}\b|Lunar Lake|\bRX\s*90\d{2}\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
 }

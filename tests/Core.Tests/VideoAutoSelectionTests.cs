@@ -149,6 +149,7 @@ public sealed class VideoAutoSelectionTests
     [InlineData("NVIDIA GeForce RTX 4090", false)]
     [InlineData("NVIDIA RTX 6000 Ada Generation", false)]
     [InlineData("Intel(R) Arc(TM) A770 Graphics", false)]
+    [InlineData("AMD Radeon RX 9060 XT", true)]
     [InlineData("AMD Radeon RX 7900 XTX", false)]
     public void FlagshipSiliconIsRecognisedByAdapterName(string adapter, bool expected)
         => Assert.Equal(expected, GpuAdapters.IsFlagshipAv1(new[] { adapter }));
@@ -198,11 +199,16 @@ public sealed class VideoAutoSelectionTests
     [Theory]
     [InlineData(500)]
     [InlineData(930)]
-    public void ShortClipsStayInSoftwareOnAcPowerOnAnyGpu(double megapixels)
+    public void ShortClipsLeaveSoftwareOnlyForTheNewestAv1Silicon(double megapixels)
     {
-        Assert.False(Decide(Rtx5080, megapixels).UseHardware);
+        Assert.True(Decide(Rtx5080, megapixels).UseHardware);
+        Assert.False(Decide(Rtx4070, megapixels).UseHardware);
         Assert.False(Decide(Rtx3080, megapixels).UseHardware);
     }
+
+    [Fact]
+    public void AClipOfASecondOrTwoStaysInSoftwareEvenOnTheNewestSilicon()
+        => Assert.False(Decide(Rtx5080, 150).UseHardware);
 
     [Fact]
     public void ThresholdsGrowAsTheGpuEncoderGetsOlder()
@@ -273,9 +279,9 @@ public sealed class VideoAutoSelectionTests
     private static Dictionary<string, object?> Meta(params (string Key, object? Value)[] values) => values.ToDictionary(v => v.Key, v => v.Value);
 
     [Fact]
-    public async Task AutoStaysOnSoftwareAv1ForAShortClipEvenWithTheFastestGpu()
+    public async Task AutoStaysOnSoftwareAv1ForAShortClipOnFirstGenerationAv1Hardware()
     {
-        var plan = await PlanAsync(Probe(duration: 8), Rtx5080);
+        var plan = await PlanAsync(Probe(duration: 8), Rtx4070);
 
         Assert.False(plan.Encoder.UseHardwareEncoder);
         Assert.Equal("libsvtav1", plan.Encoder.VideoEncoder);

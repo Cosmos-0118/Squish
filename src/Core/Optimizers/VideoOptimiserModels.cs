@@ -45,7 +45,7 @@ public sealed record VideoEncoderSelection(
             RateControlValueOverride = rateControlValueOverride
         };
 
-    public static VideoEncoderSelection Hardware(VideoCodec codec, string encoder, string container, string pixelFormat, string acceleration, string? outputFormat, int quality, IReadOnlyList<string>? additionalArgs, bool supportsTwoPass, int suggestedLookahead, bool sceneCutAware, string rateControlFlag = "-cq", string? rateControlValueOverride = null)
+    public static VideoEncoderSelection Hardware(VideoCodec codec, string encoder, string container, string pixelFormat, string? acceleration, string? outputFormat, int quality, IReadOnlyList<string>? additionalArgs, bool supportsTwoPass, int suggestedLookahead, bool sceneCutAware, string rateControlFlag = "-cq", string? rateControlValueOverride = null)
         => new(codec, container, encoder, pixelFormat, true, acceleration, outputFormat, quality, null, additionalArgs ?? Array.Empty<string>(), supportsTwoPass, false, suggestedLookahead, sceneCutAware, rateControlFlag)
         {
             RateControlValueOverride = rateControlValueOverride

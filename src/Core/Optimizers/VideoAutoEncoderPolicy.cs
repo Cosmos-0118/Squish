@@ -103,7 +103,7 @@ internal static class VideoAutoEncoderPolicy
             return new(true, $"on {power}, {megapixels:0} MP");
         }
 
-        if (megapixels <= options.AutoCpuMaxMegapixels && !onBattery)
+        if (megapixels <= options.AutoCpuMaxMegapixels && !onBattery && tier != GpuEncoderTier.Flagship)
         {
             return new(false, $"{megapixels:0} MP is quick in software");
         }

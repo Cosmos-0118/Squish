@@ -93,9 +93,13 @@ public sealed record VideoOptimiserOptions
 
     public string SoftwarePresetHevcAggressive { get; init; } = "slow";
 
-    public string SoftwarePresetAv1Gentle { get; init; } = "6";
+    /// <summary>
+    /// SVT-AV1 preset 8: about 2.5x as fast as preset 5, for files 5-20% larger at the same score. It is the fastest preset
+    /// that keeps the screen-content tools; 9 and up lose them and fall apart on screen recordings.
+    /// </summary>
+    public string SoftwarePresetAv1Gentle { get; init; } = "8";
 
-    public string SoftwarePresetAv1Aggressive { get; init; } = "5";
+    public string SoftwarePresetAv1Aggressive { get; init; } = "8";
 
     public string SoftwarePresetVp9Gentle { get; init; } = "2";
 
@@ -164,6 +168,12 @@ public sealed record VideoOptimiserOptions
     public double QualitySearchMaxBitrateRatioAggressive { get; init; } = 0.4;
 
     /// <summary>
+    /// Added to the target when a GPU encoder is searched: the short samples score 2-4 points better than the same frames in
+    /// the full GPU encode (measured with av1_amf), while software encodes come out at or above their samples.
+    /// </summary>
+    public double QualitySearchHardwareMargin { get; init; } = 3;
+
+    /// <summary>
     /// The bitrate cap may push the sampled score at most this far below the target. Beyond that the source is
     /// already efficient and keeping it beats crushing it.
     /// </summary>
@@ -178,11 +188,14 @@ public sealed record VideoOptimiserOptions
     /// </summary>
     public bool EnableAdaptiveAutoEncoder { get; init; } = true;
 
-    /// <summary>On AC power, jobs up to this many megapixels of work (~15 s of 1080p30) always use software.</summary>
+    /// <summary>On AC power, jobs up to this many megapixels of work (~15 s of 1080p30) use software, except on the newest AV1 silicon.</summary>
     public double AutoCpuMaxMegapixels { get; init; } = 1_000;
 
-    /// <summary>Jobs above this many megapixels (~30 s of 1080p30 is 1,900) go to the GPU with latest-generation AV1 silicon.</summary>
-    public double AutoGpuMinMegapixelsFlagship { get; init; } = 1_900;
+    /// <summary>
+    /// Jobs above this many megapixels (~3 s of 1080p30) go to the GPU with latest-generation AV1 silicon, which matches
+    /// SVT-AV1 preset 8 within about 25% of the size and finishes 2-3x sooner. Only the shortest clips stay in software.
+    /// </summary>
+    public double AutoGpuMinMegapixelsFlagship { get; init; } = 200;
 
     /// <summary>Threshold for first-generation hardware AV1 (~30 s of 1080p60).</summary>
     public double AutoGpuMinMegapixelsAv1 { get; init; } = 3_700;

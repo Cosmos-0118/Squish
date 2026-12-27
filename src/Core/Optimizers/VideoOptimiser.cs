@@ -93,6 +93,7 @@ public sealed class VideoOptimiser : IOptimiser
             return await RunRemuxOptimisationAsync(request, plan, context, cancellationToken).ConfigureAwait(false);
         }
 
+        var sourceStamp = SourceStamp.Take(plan.SourcePath);
         context.ReportProgress(5, "Preparing encoder");
 
         var search = await _qualitySearch.SearchAsync(plan, context, searchCache, cancellationToken).ConfigureAwait(false);
@@ -208,6 +209,12 @@ public sealed class VideoOptimiser : IOptimiser
             {
                 context.ReportProgress(100, "Original already optimal");
                 return new OptimisationResult(request.RequestId, OptimisationStatus.Succeeded, plan.SourcePath, "Original already optimal");
+            }
+
+            if (!sourceStamp.Matches(plan.SourcePath))
+            {
+                context.ReportProgress(100, SourceStamp.ChangedMessage);
+                return new OptimisationResult(request.RequestId, OptimisationStatus.Succeeded, plan.SourcePath, SourceStamp.ChangedMessage);
             }
 
             // Read the source times first: when the output replaces the source in place, the copy below overwrites them.
@@ -1621,6 +1628,11 @@ public sealed class VideoOptimiser : IOptimiser
             return HardwareRateControlHelper.GetQuality(targetCodec, adjusted, options, aggressive);
         }
 
+        // From RDNA 3 on, AMD's video engine takes decode and encode work from one queue, so decoding there steals time from the
+        // encoder: 1080p60 ran 1.8x faster decoded on the CPU. On battery the engine still does both, for a fraction of the energy.
+        var onBattery = (options.PowerStateOverride ?? VideoPowerStatus.Current()) is VideoPowerState.Battery or VideoPowerState.BatterySaver;
+        var amfDecoder = hardware.SupportsAv1Amf && !onBattery ? null : "d3d11va";
+
         // NVIDIA's newest silicon has the "ultra high quality" tune; everything else uses plain "hq".
         var nvencTune = hardware.FlagshipAv1Silicon && hardware.SupportsAv1Nvenc ? "uhq" : "hq";
 
@@ -1636,7 +1648,7 @@ public sealed class VideoOptimiser : IOptimiser
                 if (hardware.CanEncodeH264Amf)
                 {
                     var quality = BuildHardwareQuality(VideoCodec.H264, options.HardwareQuality);
-                    selection = VideoEncoderSelection.Hardware(VideoCodec.H264, options.HardwareEncoder, container, "yuv420p", "d3d11va", null, quality, AmfProfile(preset), supportsTwoPass: false, suggestedLookahead: 0, sceneCutAware: false);
+                    selection = VideoEncoderSelection.Hardware(VideoCodec.H264, options.HardwareEncoder, container, "yuv420p", amfDecoder, null, quality, AmfProfile(preset), supportsTwoPass: false, suggestedLookahead: 0, sceneCutAware: false);
                     return true;
                 }
                 if (hardware.CanEncodeH264Qsv)
@@ -1662,7 +1674,7 @@ public sealed class VideoOptimiser : IOptimiser
                         options.HardwareEncoderHevc,
                         container,
                         "p010le",
-                        "d3d11va",
+                        amfDecoder,
                         null,
                         quality,
                         amdProfile.Arguments.Concat(hevcTag).ToArray(),
@@ -1690,7 +1702,7 @@ public sealed class VideoOptimiser : IOptimiser
                 if (hardware.SupportsAv1Amf)
                 {
                     var quality = BuildHardwareQuality(VideoCodec.Av1, options.HardwareQualityAv1, 4);
-                    selection = VideoEncoderSelection.Hardware(VideoCodec.Av1, options.HardwareEncoderAv1, container, "p010le", "d3d11va", null, quality, AmfProfile(preset), supportsTwoPass: false, suggestedLookahead: 0, sceneCutAware: false);
+                    selection = VideoEncoderSelection.Hardware(VideoCodec.Av1, options.HardwareEncoderAv1, container, "p010le", amfDecoder, null, quality, AmfProfile(preset), supportsTwoPass: false, suggestedLookahead: 0, sceneCutAware: false);
                     return true;
                 }
                 if (hardware.SupportsAv1Qsv)
@@ -1752,7 +1764,14 @@ public sealed class VideoOptimiser : IOptimiser
     /// quantiser too, and at equal SSIMULACRA2 it came out larger on 2 of 3 real clips (Sintel +56%, Jellyfish +23%).
     /// </summary>
     internal static string[] AmfProfile(VideoEncoderPreset preset)
-        => new[] { "-quality", preset == VideoEncoderPreset.GpuSimple ? "balanced" : "quality", "-usage", "transcoding" };
+        => new[] { "-quality", AmfSpeed(preset), "-usage", "transcoding" };
+
+    /// <summary>
+    /// Auto takes AMF's "balanced" speed: nearly twice as fast as "quality" (400 against 220 fps for 1080p AV1 on RDNA 4) for
+    /// about 6% more bytes. Choosing a GPU preset by hand asks for the GPU's best quality.
+    /// </summary>
+    private static string AmfSpeed(VideoEncoderPreset preset)
+        => preset is VideoEncoderPreset.GpuSimple or VideoEncoderPreset.Auto ? "balanced" : "quality";
 
     internal static string[] QsvProfile(VideoEncoderPreset preset, IEnumerable<string> extra, bool adaptiveFrames = true)
     {
@@ -1789,7 +1808,7 @@ public sealed class VideoOptimiser : IOptimiser
             }, "-rc", "cqp"),
             _ => (new[]
             {
-                "-quality", "quality",
+                "-quality", AmfSpeed(preset),
                 "-usage", "transcoding",
                 "-profile:v", "main10",
                 "-level", "5.1"

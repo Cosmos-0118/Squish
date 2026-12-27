@@ -13,7 +13,9 @@ internal sealed record CrfSearchOutcome(CrfProbe Chosen, bool TargetMet, IReadOn
 /// <summary>
 /// Content-adaptive constant-quality selection ("ab-av1" style): finds the <em>highest</em> CRF (smallest file)
 /// whose sampled quality still meets the target. Quality falls almost linearly with CRF over the useful range, so a
-/// slope-guided secant converges in two or three probes instead of a blind bisection over the whole range.
+/// slope-guided secant converges in two or three probes instead of a blind bisection over the whole range. Given a second
+/// starting point, both are measured at the same time and, when they straddle the target, the answer is interpolated
+/// between them, which usually settles the search in a single round.
 /// </summary>
 internal static class CrfSearch
 {
@@ -26,7 +28,8 @@ internal static class CrfSearch
         Func<int, CancellationToken, Task<CrfProbe?>> probe,
         int maxProbes,
         CancellationToken token,
-        double tolerance = 2.0)
+        double tolerance = 2.0,
+        int? companionCrf = null)
     {
         if (minCrf > maxCrf)
         {
@@ -38,28 +41,46 @@ internal static class CrfSearch
         CrfProbe? lowestFailing = null;    // lowest CRF that missed it
         var next = Math.Clamp(startCrf, minCrf, maxCrf);
 
+        int? companion = companionCrf is { } other && Math.Clamp(other, minCrf, maxCrf) is var clamped && clamped != next ? clamped : null;
+
         for (var i = 0; i < maxProbes; i++)
         {
             token.ThrowIfCancellationRequested();
 
+            var second = i == 0 && companion is { } paired ? probe(paired, token) : null;
             var result = await probe(next, token).ConfigureAwait(false);
-            if (result is null)
+            var failed = result is null;
+            foreach (var entry in new[] { result, second is null ? null : await second.ConfigureAwait(false) })
+            {
+                if (entry is not { } value)
+                {
+                    continue;
+                }
+
+                measured.Add(value);
+                if (value.Score >= targetScore)
+                {
+                    if (bestPassing is null || value.Crf > bestPassing.Value.Crf)
+                    {
+                        bestPassing = value;
+                    }
+                }
+                else if (lowestFailing is null || value.Crf < lowestFailing.Value.Crf)
+                {
+                    lowestFailing = value;
+                }
+            }
+
+            if (failed)
             {
                 // Encoder or scorer failed: no basis for a decision.
                 return measured.Count == 0 ? null : Conclude(measured, bestPassing, targetScore);
             }
 
-            measured.Add(result.Value);
-            if (result.Value.Score >= targetScore)
+            if (second is not null)
             {
-                if (bestPassing is null || result.Value.Crf > bestPassing.Value.Crf)
-                {
-                    bestPassing = result.Value;
-                }
-            }
-            else if (lowestFailing is null || result.Value.Crf < lowestFailing.Value.Crf)
-            {
-                lowestFailing = result.Value;
+                // Continue from whichever of the two ended up next to the target.
+                result = bestPassing ?? lowestFailing;
             }
 
             // Converged: adjacent CRFs straddle the target...
@@ -70,9 +91,14 @@ internal static class CrfSearch
 
             // ...or a passing probe already sits within the tolerance band above it (each CRF step is worth a few
             // percent of bitrate; squeezing out the last step is not worth another sampled encode).
-            if (result.Value.Score >= targetScore && result.Value.Score - targetScore <= tolerance)
+            if (result!.Value.Score >= targetScore && result.Value.Score - targetScore <= tolerance)
             {
                 break;
+            }
+
+            if (companion is not null && bestPassing is { } above && lowestFailing is { } below && below.Crf > above.Crf)
+            {
+                return new CrfSearchOutcome(Interpolate(above, below, targetScore), true, measured);
             }
 
             var candidate = PredictNext(result.Value, bestPassing, lowestFailing, targetScore, priorSlopePerCrf, minCrf, maxCrf);
@@ -85,6 +111,27 @@ internal static class CrfSearch
         }
 
         return Conclude(measured, bestPassing, targetScore);
+    }
+
+    /// <summary>
+    /// The probe expected between a passing and a failing one: score is close to linear in the quantiser and bitrate close to
+    /// exponential. Aims a point above the target, so the curve's bend does not land it just below.
+    /// </summary>
+    private static CrfProbe Interpolate(CrfProbe pass, CrfProbe fail, double target)
+    {
+        const double margin = 1.0;
+        var share = Math.Clamp((pass.Score - target - margin) / (pass.Score - fail.Score), 0, 1);
+        var steps = (int)Math.Floor(share * (fail.Crf - pass.Crf));
+        if (steps <= 0)
+        {
+            return pass;
+        }
+
+        share = steps / (double)(fail.Crf - pass.Crf);
+        var bitrate = pass.BitrateKbps > 0 && fail.BitrateKbps > 0
+            ? pass.BitrateKbps * Math.Pow(fail.BitrateKbps / pass.BitrateKbps, share)
+            : pass.BitrateKbps;
+        return new CrfProbe(pass.Crf + steps, pass.Score + (fail.Score - pass.Score) * share, bitrate);
     }
 
     /// <summary>

@@ -142,7 +142,24 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
     /// <summary>What is left of one search's allowance for prepared references (searches may run concurrently).</summary>
     private sealed class CacheBudget
     {
+        private readonly object _gate = new();
+
         public long RemainingPixels = PerceptualReference.MaxCachedFullCoveragePixels;
+
+        /// <summary>Windows are prepared side by side, so taking from the allowance has to be atomic.</summary>
+        public bool TryTake(long pixels)
+        {
+            lock (_gate)
+            {
+                if (pixels > RemainingPixels)
+                {
+                    return false;
+                }
+
+                RemainingPixels -= pixels;
+                return true;
+            }
+        }
     }
 
     public FfmpegVideoQualitySearch(VideoOptimiserOptions options)
@@ -192,27 +209,15 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             var referenceClock = Stopwatch.StartNew();
             if (!reused)
             {
-                var built = new List<SampleReference>();
-                try
-                {
-                    foreach (var sample in PlanSamples(duration))
-                    {
-                        // Every window goes through the same filters, so the frame geometry measured on the first one holds for the rest.
-                        (int, int)? knownSize = built.Count > 0 ? (built[0].Width, built[0].Height) : null;
-                        var reference = await BuildReferenceAsync(plan, sample, cacheBudget, knownSize, cache, cancellationToken).ConfigureAwait(false);
-                        if (reference is null)
-                        {
-                            DisposeReferences(built);
-                            return null;
-                        }
-
-                        built.Add(reference);
-                    }
-                }
-                catch
+                var windows = PlanSamples(duration);
+                // Every window goes through the same filters, so the frame geometry is measured once, next to the first decode.
+                var frameSizeTask = MeasureFrameSizeAsync(plan, windows[0], cancellationToken);
+                var results = await RunWindowsAsync(windows.Count, framePixels, index => BuildReferenceAsync(plan, windows[index], cacheBudget, frameSizeTask, cache, cancellationToken)).ConfigureAwait(false);
+                var built = results.OfType<SampleReference>().ToList();
+                if (built.Count < windows.Count)
                 {
                     DisposeReferences(built);
-                    throw;
+                    return null;
                 }
 
                 references = built;
@@ -225,6 +230,11 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
             Log.Debug($"Quality search: reference frames for {references.Count} window(s) {(reused ? "reused" : $"took {referenceClock.ElapsedMilliseconds} ms")}");
             var target = plan.AggressiveQuality ? _options.QualityTargetScoreAggressive : _options.QualityTargetScore;
+            if (plan.Encoder.UseHardwareEncoder)
+            {
+                target += _options.QualitySearchHardwareMargin;
+            }
+
             // GPU encoders are searched over their own constant-quality quantiser instead of a CRF.
             int minCrf, maxCrf, startCrf;
             double slope;
@@ -235,16 +245,20 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             else
             {
                 (minCrf, maxCrf, slope) = Range(plan.Encoder.Codec);
-                startCrf = plan.Encoder.Quality;
+                // The fixed CRF is a cautious blind choice; real footage nearly always clears the target well above it, so the
+                // search starts where it usually ends and saves a probe.
+                startCrf = plan.Encoder.Quality + (plan.Encoder.Codec == VideoCodec.Av1 ? SvtAv1SearchHeadStart : 0);
             }
 
             async Task<CrfProbe?> Probe(int crf, CancellationToken token)
             {
                 context.ReportProgress(8, $"Testing quality at CRF {crf}");
-                return await MeasureAsync(plan, references, crf, workDirectory, token).ConfigureAwait(false);
+                return await MeasureAsync(plan, references, framePixels, crf, workDirectory, token).ConfigureAwait(false);
             }
 
-            var outcome = await CrfSearch.FindAsync(startCrf, minCrf, maxCrf, target, slope, Probe, _options.QualitySearchMaxProbes, cancellationToken).ConfigureAwait(false);
+            // Two quantisers about ten points apart are measured together; the target normally lies between them.
+            var companion = startCrf + (int)Math.Round(-SearchSpreadPoints / slope);
+            var outcome = await CrfSearch.FindAsync(startCrf, minCrf, maxCrf, target, slope, Probe, _options.QualitySearchMaxProbes, cancellationToken, companionCrf: companion).ConfigureAwait(false);
             if (outcome is null)
             {
                 return null;
@@ -283,6 +297,43 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             }
 
             TryDeleteDirectory(workDirectory);
+        }
+    }
+
+    private const double SearchSpreadPoints = 9;
+
+    // CRF steps between SVT-AV1's fixed CRF and where the search usually ends (50-55 against a fixed 40 in aggressive mode).
+    private const int SvtAv1SearchHeadStart = 10;
+
+    /// <summary>
+    /// Runs one task per sampled window side by side: a two-second clip cannot keep every core busy on its own. Above 1440p
+    /// they take turns, because each encoder instance then holds gigabytes. Finishes every started window before a failure
+    /// surfaces, and disposes the references that were already built.
+    /// </summary>
+    private static async Task<T[]> RunWindowsAsync<T>(int count, long framePixels, Func<int, Task<T>> run)
+    {
+        using var gate = new SemaphoreSlim(framePixels > 4_000_000 ? 1 : 3);
+        var tasks = Enumerable.Range(0, count).Select(async index =>
+        {
+            await gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await run(index).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        try
+        {
+            return await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            DisposeReferences(tasks.Where(task => task.IsCompletedSuccessfully).Select(task => (object?)task.Result).OfType<SampleReference>());
+            throw;
         }
     }
 
@@ -329,20 +380,18 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
         try
         {
-            double kept = 0, total = 0;
-            foreach (var window in PlanSamples(duration))
+            var windows = PlanSamples(duration);
+            var framePixels = (long)(probe.Video?.Width ?? 1920) * (probe.Video?.Height ?? 1080);
+            // Frames in the window are counted, not derived from the container's frame rate, so variable-frame-rate
+            // recordings (screen captures that idle, phone video) are measured correctly.
+            var counts = await RunWindowsAsync(windows.Count, framePixels, index => CountWindowFramesAsync(decimation, source.Value, windows[index], cache, cancellationToken)).ConfigureAwait(false);
+            if (counts.Any(count => count is null))
             {
-                // Frames in the window are counted, not derived from the container's frame rate, so variable-frame-rate
-                // recordings (screen captures that idle, phone video) are measured correctly.
-                if (await CountWindowFramesAsync(decimation, source.Value, window, cache, cancellationToken).ConfigureAwait(false) is not { } counts)
-                {
-                    return null;
-                }
-
-                kept += counts.Kept;
-                total += counts.Total;
+                return null;
             }
 
+            double kept = counts.Sum(count => count!.Value.Kept);
+            double total = counts.Sum(count => count!.Value.Total);
             return total <= 0 ? null : Math.Clamp(1.0 - kept / total, 0.0, 1.0);
         }
         catch (OperationCanceledException)
@@ -380,7 +429,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
     {
         VideoCodec.H264 => (16, 34, -2.8),
         VideoCodec.Hevc => (18, 36, -2.6),
-        VideoCodec.Av1 => (22, 55, -0.8),
+        VideoCodec.Av1 => (22, 60, -0.8),
         VideoCodec.Vp9 => (24, 48, -1.4),
         _ => (18, 40, -2.0)
     };
@@ -408,7 +457,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
     // ---- reference frames -----------------------------------------------------------------------------------
 
-    private async Task<SampleReference?> BuildReferenceAsync(VideoOptimiserPlan plan, SampleWindow window, CacheBudget budget, (int Width, int Height)? knownSize, VideoSearchCache? cache, CancellationToken token)
+    private async Task<SampleReference?> BuildReferenceAsync(VideoOptimiserPlan plan, SampleWindow window, CacheBudget budget, Task<(int Width, int Height)> frameSize, VideoSearchCache? cache, CancellationToken token)
     {
         var fps = plan.SourceProbe?.Video?.FrameRate is double rate && rate > 1 ? Math.Min(rate, plan.CapFps ? plan.TargetFps : rate) : 30.0;
         var expectedFrames = Math.Max(4, (int)(window.Seconds * fps));
@@ -444,14 +493,13 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
             // Keep the prepared reference of as many frames as the allowance covers (the same cap the image search uses), so
             // the second and later probes only pay for the candidate side of each comparison.
-            if (tiles.TilePixels <= budget.RemainingPixels)
+            if (budget.TryTake(tiles.TilePixels))
             {
-                budget.RemainingPixels -= tiles.TilePixels;
                 tiles.EnableCaching();
             }
 
             return tiles;
-        }, token, knownSize: knownSize).ConfigureAwait(false);
+        }, token, knownSize: await frameSize.ConfigureAwait(false)).ConfigureAwait(false);
         if (references.Count == 0)
         {
             return null;
@@ -629,6 +677,10 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
         return frames;
     }
 
+    /// <summary>Size of the frames the plan's filters produce.</summary>
+    private Task<(int Width, int Height)> MeasureFrameSizeAsync(VideoOptimiserPlan plan, SampleWindow window, CancellationToken token)
+        => ProbeFrameSizeAsync(plan.SourcePath.Value, plan.Filters, window, inputIsSample: false, token);
+
     private async Task<(int Width, int Height)> ProbeFrameSizeAsync(string input, IReadOnlyList<string> filters, SampleWindow window, bool inputIsSample, CancellationToken token)
     {
         // ffprobe on the container gives the pre-filter size; run a single filtered frame through ffmpeg to learn the real one.
@@ -709,20 +761,16 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
     // ---- candidate measurement ----------------------------------------------------------------------------------
 
-    private async Task<CrfProbe?> MeasureAsync(VideoOptimiserPlan plan, IReadOnlyList<SampleReference> references, int crf, string workDirectory, CancellationToken token)
+    private async Task<CrfProbe?> MeasureAsync(VideoOptimiserPlan plan, IReadOnlyList<SampleReference> references, long framePixels, int crf, string workDirectory, CancellationToken token)
     {
-        var scores = new List<double>();
-        double totalBytes = 0;
-        double totalSeconds = 0;
         long encodeMs = 0, decodeMs = 0, scoreMs = 0;
-        var clock = Stopwatch.StartNew();
 
         var encoder = VideoOptimiser.WithSearchedQuality(plan.Encoder, crf);
         var codecArgs = VideoOptimiser.BuildVideoCodecArguments(_options, encoder, plan.AggressiveQuality, plan.LookaheadFrames, plan.SourceProbe);
         // Samples are decoded in software, so the GPU's decode flags (input options) do not apply.
         codecArgs = FasterPresetForSampling(ExternalVideoToolchain.PartitionCodecArguments(codecArgs).EncoderScoped, encoder.Codec);
 
-        for (var index = 0; index < references.Count; index++)
+        async Task<(long Bytes, double Seconds, List<double?> Scores)?> MeasureWindowAsync(int index)
         {
             token.ThrowIfCancellationRequested();
             var reference = references[index];
@@ -738,17 +786,16 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             args.AddRange(codecArgs);
             args.AddRange(new[] { "-f", "matroska", samplePath });
 
-            clock.Restart();
+            var clock = Stopwatch.StartNew();
             var run = await ProcessRunner.RunAsync(_options.FfmpegPath, args, ProcessRunnerOptions.Create(throwOnError: false), token).ConfigureAwait(false);
-            encodeMs += clock.ElapsedMilliseconds;
+            Interlocked.Add(ref encodeMs, clock.ElapsedMilliseconds);
             if (run.ExitCode != 0 || !File.Exists(samplePath))
             {
                 Log.Warning($"Sample encode failed (CRF {crf}): {run.StandardError}");
                 return null;
             }
 
-            totalBytes += new FileInfo(samplePath).Length;
-            totalSeconds += reference.Window.Seconds;
+            var bytes = new FileInfo(samplePath).Length;
 
             clock.Restart();
             long scoring = 0;
@@ -764,23 +811,21 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
                 scoring += (long)Stopwatch.GetElapsedTime(scoreStart).TotalMilliseconds;
                 return value;
             }, token, inputIsSample: true, knownSize: (reference.Width, reference.Height)).ConfigureAwait(false);
-            scoreMs += scoring;
-            decodeMs += clock.ElapsedMilliseconds - scoring;
-            if (frameScores.Count == 0)
-            {
-                return null;
-            }
-
-            foreach (var frameScore in frameScores)
-            {
-                if (frameScore is double value)
-                {
-                    scores.Add(value);
-                }
-            }
-
+            Interlocked.Add(ref scoreMs, scoring);
+            Interlocked.Add(ref decodeMs, clock.ElapsedMilliseconds - scoring);
             TryDelete(samplePath);
+            return frameScores.Count == 0 ? null : (bytes, reference.Window.Seconds, frameScores);
         }
+
+        var windows = await RunWindowsAsync(references.Count, framePixels, MeasureWindowAsync).ConfigureAwait(false);
+        if (windows.Any(window => window is null))
+        {
+            return null;
+        }
+
+        double totalBytes = windows.Sum(window => window!.Value.Bytes);
+        var totalSeconds = windows.Sum(window => window!.Value.Seconds);
+        var scores = windows.SelectMany(window => window!.Value.Scores).OfType<double>().ToList();
 
         if (scores.Count == 0 || totalSeconds <= 0)
         {
@@ -795,7 +840,11 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
         return new CrfProbe(crf, score, totalBytes * 8 / totalSeconds / 1000.0);
     }
 
-    /// <summary>Samples are encoded one speed notch faster than the final run: cheaper, and conservative (slower presets only improve quality).</summary>
+    /// <summary>
+    /// Samples are encoded one speed notch faster than the final run: cheaper, and conservative (slower presets only improve
+    /// quality). SVT-AV1 stops at preset 8: 9 and up score far lower at the same CRF, so the search would pick a needlessly low
+    /// one and the real encode would come out too large.
+    /// </summary>
     internal static IReadOnlyList<string> FasterPresetForSampling(IReadOnlyList<string> args, VideoCodec codec)
     {
         var result = new List<string>(args.Count);
@@ -859,7 +908,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
         if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
         {
-            return codec == VideoCodec.Av1 ? Math.Min(12, number + 2).ToString(CultureInfo.InvariantCulture) : value;
+            return codec == VideoCodec.Av1 ? Math.Max(number, Math.Min(8, number + 2)).ToString(CultureInfo.InvariantCulture) : value;
         }
 
         // Named presets (x264, x265, and Intel QSV for every codec including AV1).
