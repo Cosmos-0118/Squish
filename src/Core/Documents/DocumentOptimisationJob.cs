@@ -309,7 +309,9 @@ internal sealed class DocumentOptimisationJob : IDisposable
             needs = OoxmlImageUsage.Analyse(archive, analysed);
         }
 
-        var ordered = groups.Values.ToList();
+        // Largest first, so the run does not end with one worker busy on a big picture and the others idle.
+        var ordered = groups.Values.OrderByDescending(members => members[0].Entry.Length).ToList();
+        var hasJpegli = ImageToolset.Resolve(_options.ImageOptions.AdvancedCodecs).Cjpegli is not null;
         var results = new GroupResult?[ordered.Count];
         var done = 0;
         var workers = Math.Clamp(Environment.ProcessorCount / 2, 1, 3);
@@ -324,8 +326,9 @@ internal sealed class DocumentOptimisationJob : IDisposable
             var longEdge = format == DocumentFormat.Ooxml ? TargetLongEdge(stagedFile, names2, needs) : 0;
 
             var probe = ImageIO.Probe(stagedFile.Value);
-            using var lease = await budget.AcquireAsync(probe is null ? 1 : (long)probe.Width * probe.Height, _token).ConfigureAwait(false);
-            var result = await RunImagePipelineAsync(stagedFile, format, longEdge).ConfigureAwait(false);
+            var pixels = probe is null ? 1 : (long)probe.Width * probe.Height;
+            using var lease = await budget.AcquireAsync(pixels, _token).ConfigureAwait(false);
+            var result = await OptimisePictureAsync(stagedFile, format, longEdge, EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, pixels, hasJpegli)).ConfigureAwait(false);
             var count = Interlocked.Increment(ref done);
             _context.ReportProgress(8 + 60.0 * count / ordered.Count, $"Optimised picture {count} of {ordered.Count}");
             if (result is { } outputFile)
@@ -445,7 +448,32 @@ internal sealed class DocumentOptimisationJob : IDisposable
         return Math.Max(longEdge, 640);
     }
 
-    private async Task<FilePath?> RunImagePipelineAsync(FilePath staged, DocumentFormat format, int longEdge)
+    private async Task<FilePath?> OptimisePictureAsync(FilePath staged, DocumentFormat format, int longEdge, bool jpegliOnly)
+    {
+        var lossy = await RunImagePipelineAsync(staged, format, longEdge, jpegliOnly, losslessOnly: false).ConfigureAwait(false);
+
+        // jpegtran is off together with mozjpeg, so a small JPEG that did not shrink clearly still gets its lossless pass. A
+        // picture to downsample never had one: its full-resolution file is not what is wanted.
+        if (!jpegliOnly || longEdge > 0 || staged.Extension is not ("jpg" or "jpeg"))
+        {
+            return lossy;
+        }
+
+        var original = new FileInfo(staged.Value).Length;
+        long? lossySize = lossy is { } file && file.Value != staged.Value ? new FileInfo(file.Value).Length : null;
+        if (!EmbeddedPictures.NeedsLosslessPass(lossySize, original))
+        {
+            return lossy;
+        }
+
+        // An empty quality range leaves the JPEG path with nothing but its lossless pass.
+        var lossless = await RunImagePipelineAsync(staged, format, longEdge, jpegliOnly: false, losslessOnly: true).ConfigureAwait(false);
+        return lossless is { } kept && kept.Value != staged.Value && EmbeddedPictures.PreferLossless(new FileInfo(kept.Value).Length, lossySize, _aggressive)
+            ? lossless
+            : lossy;
+    }
+
+    private async Task<FilePath?> RunImagePipelineAsync(FilePath staged, DocumentFormat format, int longEdge, bool jpegliOnly, bool losslessOnly)
     {
         var baseline = _options.ImageOptions;
         var convertToJpeg = _aggressive && format == DocumentFormat.Ooxml
@@ -460,12 +488,14 @@ internal sealed class DocumentOptimisationJob : IDisposable
             RetinaLongEdgePixels = longEdge > 0 ? longEdge : baseline.RetinaLongEdgePixels,
             PreserveDates = false,
             RequireSizeImprovement = true,
-            AdvancedCodecs = baseline.AdvancedCodecs with { AllowWebpOutput = false, AllowAvifOutput = false }
+            MaximumLossyQuality = losslessOnly ? baseline.MinimumLossyQuality : baseline.MaximumLossyQuality,
+            AdvancedCodecs = EmbeddedPictures.Codecs(baseline.AdvancedCodecs, jpegliOnly)
         };
 
         var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            [OptimisationMetadata.OutputReplaceOriginal] = true,
+            // The result goes beside the staged file, which a second (lossless) run may still need.
+            [OptimisationMetadata.OutputReplaceOriginal] = false,
             [OptimisationMetadata.ImageAggressive] = _aggressive,
             [OptimisationMetadata.PixelBudgetHeld] = true
         };

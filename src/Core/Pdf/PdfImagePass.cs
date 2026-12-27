@@ -619,7 +619,9 @@ internal sealed class PdfImagePass
         {
             _token.ThrowIfCancellationRequested();
             await ExportAsync(batch, $"images{batchNumber++}").ConfigureAwait(false);
-            await Parallel.ForEachAsync(batch, new ParallelOptions { MaxDegreeOfParallelism = Workers, CancellationToken = _token }, async (id, _) =>
+            // Largest first, so the batch does not end with one worker busy on a big picture and the others idle.
+            var ordered = batch.OrderByDescending(id => ReferenceSize(id, 0));
+            await Parallel.ForEachAsync(ordered, new ParallelOptions { MaxDegreeOfParallelism = Workers, CancellationToken = _token }, async (id, _) =>
             {
                 var number = Interlocked.Increment(ref done);
                 _context.ReportProgress(30 + 50.0 * number / images.Count, $"Optimising picture {number} of {images.Count}");
@@ -903,34 +905,40 @@ internal sealed class PdfImagePass
 
         var best = new ImageEncoding(EncodingKind.Jpeg, staged, length, jpeg.Width, jpeg.Height, "unchanged", length);
 
-        // 1. Lossless Huffman / progressive recompression: identical pixels.
-        if (await _encoders.RecompressJpegLosslessAsync(staged, _token).ConfigureAwait(false) is { } lossless)
+        // 1. Perceptual re-encode (and downsample), unless a colour-sensitive detail makes pixel access unsafe.
+        var rawRgbCoded = jpeg.Components == 3 && jpeg.AdobeTransform == 0;
+        long? lossySize = null;
+        if (orientation == 1 && !rawRgbCoded
+            && await RunPipelineAsync(staged, convertPng: false, scale, jpeg.Width, jpeg.Height, components, minPixels: 0).ConfigureAwait(false) is { Kind: EncodingKind.Jpeg } lossy)
         {
-            var size = new FileInfo(lossless.Value).Length;
-            var (reread, _) = await ReadJpegHeaderAsync(lossless.Value, _token).ConfigureAwait(false);
-            if (size < best.Size && reread is { } r && r.Components == components && r.Width == jpeg.Width && r.Height == jpeg.Height)
+            lossySize = lossy.Size;
+            if (lossy.Size < best.Size)
             {
-                best = best with { File = lossless, Size = size, Description = "lossless" };
+                best = lossy with { ReferenceSize = length, Description = scale is null ? "re-encoded" : "downsampled" };
             }
         }
 
-        // 2. Perceptual re-encode (and downsample), unless a colour-sensitive detail makes pixel access unsafe.
-        var rawRgbCoded = jpeg.Components == 3 && jpeg.AdobeTransform == 0;
-        if (orientation == 1 && !rawRgbCoded)
+        // 2. Lossless Huffman / progressive recompression: identical pixels. A full-resolution run with every codec has already
+        // weighed it, so it only runs here when that did not happen - and when it still has a chance.
+        var weighed = lossySize is not null && scale is null && !JpegliOnly(jpeg.Width, jpeg.Height);
+        if (!weighed && EmbeddedPictures.NeedsLosslessPass(lossySize, length)
+            && await _encoders.RecompressJpegLosslessAsync(staged, _token).ConfigureAwait(false) is { } lossless)
         {
-            // The pipeline replaces its input in place, so it gets its own copy and the lossless candidate stays intact.
-            var lossyInput = _temp.New("squish-pdfimg-lossy", "jpg");
-            File.Copy(staged.Value, lossyInput.Value, overwrite: true);
-            var lossy = await RunPipelineAsync(lossyInput, convertPng: false, scale, jpeg.Width, jpeg.Height, components, minPixels: 0).ConfigureAwait(false);
-            if (lossy is { Kind: EncodingKind.Jpeg } candidate && candidate.Size < best.Size)
+            var size = new FileInfo(lossless.Value).Length;
+            var (reread, _) = await ReadJpegHeaderAsync(lossless.Value, _token).ConfigureAwait(false);
+            if (size < length && EmbeddedPictures.PreferLossless(size, lossySize, _aggressive)
+                && reread is { } r && r.Components == components && r.Width == jpeg.Width && r.Height == jpeg.Height)
             {
-                best = candidate with { ReferenceSize = length, Description = scale is null ? "re-encoded" : "downsampled" };
+                best = new ImageEncoding(EncodingKind.Jpeg, lossless, size, r.Width, r.Height, "lossless", length);
             }
         }
 
         Log.Debug($"PDF picture {id}: {jpeg.Width}x{jpeg.Height}, best {best.Description} {best.Size} of {length} bytes, usage {(usage is null ? "none" : usage.Unknown ? "unknown" : usage.Placements.Count + " placements")}");
         return best.Description == "unchanged" || best.Size >= length * 0.97 ? null : best;
     }
+
+    private bool JpegliOnly(int width, int height)
+        => EmbeddedPictures.UseJpegliOnly(_options.ImageOptions, (long)width * height, _encoders.HasJpegli);
 
     private async Task<(JpegInfo? Info, int Orientation)> InspectJpegAsync(string file)
     {
@@ -1097,12 +1105,13 @@ internal sealed class PdfImagePass
             RetinaLongEdgePixels = longEdge > 0 ? longEdge : baseline.RetinaLongEdgePixels,
             PreserveDates = false,
             RequireSizeImprovement = true,
-            AdvancedCodecs = baseline.AdvancedCodecs with { AllowWebpOutput = false, AllowAvifOutput = false }
+            AdvancedCodecs = EmbeddedPictures.Codecs(baseline.AdvancedCodecs, JpegliOnly(width, height))
         };
 
         var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            [OptimisationMetadata.OutputReplaceOriginal] = true,
+            // The result goes beside the staged file, which the lossless pass may still need.
+            [OptimisationMetadata.OutputReplaceOriginal] = false,
             [OptimisationMetadata.ImageAggressive] = _aggressive,
             [OptimisationMetadata.PixelBudgetHeld] = true
         };

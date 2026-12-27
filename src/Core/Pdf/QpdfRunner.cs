@@ -12,6 +12,7 @@ namespace Squish.Core.Pdf;
 internal sealed class QpdfRunner
 {
     private static readonly ProcessRunnerOptions Quiet = ProcessRunnerOptions.Create(throwOnError: false);
+    private const long ParallelWriteMaxBytes = 32L * 1024 * 1024;
     private readonly string _executable;
 
     public QpdfRunner(string executable)
@@ -39,17 +40,13 @@ internal sealed class QpdfRunner
 
     /// <summary>
     /// Rewrites <paramref name="input"/> with the shared write options and returns the smaller result. When the document holds
-    /// predictor-coded pictures it writes both with and without <c>--recompress-flate</c> (one after the other) and keeps the better
-    /// one, because neither choice wins for every file: recompressing helps content streams and fonts, but flattens predictors.
+    /// predictor-coded pictures it writes both with and without <c>--recompress-flate</c> and keeps the better one, because neither choice wins for every file: recompressing helps content streams and fonts, but flattens predictors.
     /// </summary>
     /// <returns>The path of the written file, or null when qpdf could not write any variant.</returns>
     public async Task<string?> WriteBestAsync(string input, string outputBase, IReadOnlyList<string> arguments, bool linearize, bool predictorsPresent, CancellationToken token)
     {
         var variants = predictorsPresent ? new[] { false, true } : new[] { true };
-        // One after the other: two qpdf processes holding the whole document at once doubled the peak for the sake of
-        // a few seconds at the very end of a run.
-        var written = new List<string>();
-        foreach (var recompress in variants)
+        async Task<string?> WriteAsync(bool recompress)
         {
             var output = $"{outputBase}-{(recompress ? "flate" : "keep")}.pdf";
             var all = new List<string> { input, output };
@@ -58,15 +55,28 @@ internal sealed class QpdfRunner
             var result = await RunAsync(all, token).ConfigureAwait(false);
             if (Succeeded(result) && File.Exists(output))
             {
-                written.Add(output);
+                return output;
             }
-            else
+
+            Log.Warning($"qpdf could not write {output}: {result.StandardError}");
+            return null;
+        }
+
+        // Side by side for ordinary files. Two qpdf processes each hold the whole document, so big ones take turns.
+        var written = new List<string?>();
+        if (new FileInfo(input).Length <= ParallelWriteMaxBytes)
+        {
+            written.AddRange(await Task.WhenAll(variants.Select(WriteAsync)).ConfigureAwait(false));
+        }
+        else
+        {
+            foreach (var recompress in variants)
             {
-                Log.Warning($"qpdf could not write {output}: {result.StandardError}");
+                written.Add(await WriteAsync(recompress).ConfigureAwait(false));
             }
         }
 
-        return written.MinBy(path => new FileInfo(path).Length);
+        return written.OfType<string>().MinBy(path => new FileInfo(path).Length);
     }
 
     /// <summary>

@@ -114,12 +114,6 @@ internal sealed class PdfOptimisationJob
         }
 
         var qpdf = new QpdfRunner(qpdfPath);
-        var encrypted = await qpdf.RunAsync(["--is-encrypted", _source.Value], _token).ConfigureAwait(false);
-        if (encrypted.ExitCode == 0)
-        {
-            return Untouched(started, "Encrypted PDF; left untouched");
-        }
-
         var workDirectory = TempRuns.CreateDirectory();
         try
         {
@@ -139,7 +133,16 @@ internal sealed class PdfOptimisationJob
         // first would deflate every stream at maximum effort only for the picture pass to unpack and deflate it all again.
         _context.ReportProgress(10, "Reading PDF structure");
         var structurePath = Path.Combine(workDirectory, "structure.json");
-        var export = await qpdf.RunAsync([_source.Value, structurePath, "--json-output", "--json-stream-data=none"], _token).ConfigureAwait(false);
+        // The encryption check is a qpdf run of its own; the export only writes a work file, so the two need not take turns.
+        var encryptedTask = qpdf.RunAsync(["--is-encrypted", _source.Value], _token);
+        var exportTask = qpdf.RunAsync([_source.Value, structurePath, "--json-output", "--json-stream-data=none"], _token);
+        await Task.WhenAll(encryptedTask, exportTask).ConfigureAwait(false);
+        if (encryptedTask.Result.ExitCode == 0)
+        {
+            return Untouched(started, "Encrypted PDF; left untouched");
+        }
+
+        var export = exportTask.Result;
         if (!QpdfRunner.Succeeded(export) || !File.Exists(structurePath))
         {
             Log.Warning($"qpdf could not read {_source.Value}: {export.StandardError}");
