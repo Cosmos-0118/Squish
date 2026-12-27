@@ -79,6 +79,38 @@ public sealed class EmbeddedPicturesTests
         }
     }
 
+    [ToolFact("jpegtran")]
+    public async Task LossyResultSurvivesALosslessPassThatLosesToIt()
+    {
+        if (ToolAvailability.Cjpegli is null)
+        {
+            return;
+        }
+
+        // Shrinks, but not to under 60%, so both passes run and the lossy file is the one that has to ship.
+        var jpeg = TestImages.SaveJpeg(TestImages.PhotoLikeRgba(640, 480, seed: 5), 640, 480, quality: 62);
+        var original = File.ReadAllBytes(jpeg.Value);
+        var source = DocumentFixtures.Docx(original, "image1.jpg", "image/jpeg", DocumentFixtures.DocumentWithPictureXml(string.Empty));
+        try
+        {
+            using var temp = new TempFileScope();
+            var encoders = new ImageEncoders(ImageToolset.Resolve(new AdvancedCodecPreferences()), temp);
+            var lossless = await encoders.RecompressJpegLosslessAsync(jpeg, CancellationToken.None);
+            Assert.NotNull(lossless);
+
+            var request = new OptimisationRequest(ItemType.Document, source, metadata: ReplaceInPlace);
+            await new DocumentOptimiser().OptimiseAsync(request, new OptimiserExecutionContext(request.RequestId, static _ => { }), CancellationToken.None);
+
+            var shipped = DocumentFixtures.ReadEntry(source.Value, "word/media/image1.jpg");
+            Assert.True(EmbeddedPictures.NeedsLosslessPass(shipped.Length, original.Length), $"{original.Length} -> {shipped.Length}: the lossless pass did not run");
+            Assert.True(shipped.Length < new FileInfo(lossless.Value.Value).Length * 0.94, $"{original.Length} -> {shipped.Length}");
+        }
+        finally
+        {
+            TestImages.TryDelete(source, jpeg);
+        }
+    }
+
     [ToolFact("qpdf")]
     public async Task SmallJpegThatCannotBeReencodedInAPdfStillGetsItsLosslessPass()
     {

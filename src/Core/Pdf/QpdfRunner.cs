@@ -40,7 +40,8 @@ internal sealed class QpdfRunner
 
     /// <summary>
     /// Rewrites <paramref name="input"/> with the shared write options and returns the smaller result. When the document holds
-    /// predictor-coded pictures it writes both with and without <c>--recompress-flate</c> and keeps the better one, because neither choice wins for every file: recompressing helps content streams and fonts, but flattens predictors.
+    /// predictor-coded pictures it writes both with and without <c>--recompress-flate</c> and keeps the better one,
+    /// because neither choice wins for every file: recompressing helps content streams and fonts, but flattens predictors.
     /// </summary>
     /// <returns>The path of the written file, or null when qpdf could not write any variant.</returns>
     public async Task<string?> WriteBestAsync(string input, string outputBase, IReadOnlyList<string> arguments, bool linearize, bool predictorsPresent, CancellationToken token)

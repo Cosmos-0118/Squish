@@ -334,6 +334,10 @@ internal sealed class DocumentOptimisationJob : IDisposable
             if (result is { } outputFile)
             {
                 results[index] = new GroupResult(outputFile, originalLength, new FileInfo(outputFile.Value).Length);
+                if (outputFile.Value != stagedFile.Value)
+                {
+                    _temp.Release(stagedFile);
+                }
             }
         }).ConfigureAwait(false);
 
@@ -466,9 +470,17 @@ internal sealed class DocumentOptimisationJob : IDisposable
             return lossy;
         }
 
+        if (lossySize is not null)
+        {
+            // Both runs name their output after the staged file; without this the second would overwrite the first.
+            var kept = _temp.New("squish-docimg-lossy", "jpg");
+            File.Move(lossy!.Value.Value, kept.Value, overwrite: true);
+            lossy = kept;
+        }
+
         // An empty quality range leaves the JPEG path with nothing but its lossless pass.
         var lossless = await RunImagePipelineAsync(staged, format, longEdge, jpegliOnly: false, losslessOnly: true).ConfigureAwait(false);
-        return lossless is { } kept && kept.Value != staged.Value && EmbeddedPictures.PreferLossless(new FileInfo(kept.Value).Length, lossySize, _aggressive)
+        return lossless is { } identical && identical.Value != staged.Value && EmbeddedPictures.PreferLossless(new FileInfo(identical.Value).Length, lossySize, _aggressive)
             ? lossless
             : lossy;
     }
