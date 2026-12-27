@@ -169,9 +169,10 @@ public sealed record VideoOptimiserOptions
 
     /// <summary>
     /// Added to the target when a GPU encoder is searched: the short samples score 2-4 points better than the same frames in
-    /// the full GPU encode (measured with av1_amf), while software encodes come out at or above their samples.
+    /// the full GPU encode (measured with av1_amf), while software encodes come out at or above their samples. Half a point of it
+    /// covers the finer keyframes, which a two-second sample sees more of than the full encode does.
     /// </summary>
-    public double QualitySearchHardwareMargin { get; init; } = 3;
+    public double QualitySearchHardwareMargin { get; init; } = 3.5;
 
     /// <summary>
     /// The bitrate cap may push the sampled score at most this far below the target. Beyond that the source is

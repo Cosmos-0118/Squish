@@ -41,6 +41,9 @@ internal interface IVideoQualitySearch
 
     Task<double?> MeasureDuplicateFrameRatioAsync(FilePath source, VideoProbeInfo probe, VideoSearchCache? cache, CancellationToken cancellationToken)
         => MeasureDuplicateFrameRatioAsync(source, probe, cancellationToken);
+
+    /// <summary>True when every audio track of <paramref name="source"/> is silent from start to end.</summary>
+    Task<bool> IsAudioSilentAsync(FilePath source, CancellationToken cancellationToken) => Task.FromResult(false);
 }
 
 /// <summary>
@@ -428,6 +431,43 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             return null;
         }
     }
+
+    // Peak level that still counts as silence: three steps of 16-bit audio, far below anything audible.
+    private const double SilencePeakDb = -80;
+
+    public async Task<bool> IsAudioSilentAsync(FilePath source, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Nearly every real recording gives itself away in the first seconds; only a quiet start pays for the whole track.
+            return await IsSilentAsync(source, seconds: 10, cancellationToken).ConfigureAwait(false)
+                && await IsSilentAsync(source, seconds: null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
+        {
+            Log.Warning($"Could not measure the audio level: {ex.Message}");
+            return false;
+        }
+    }
+
+    private async Task<bool> IsSilentAsync(FilePath source, int? seconds, CancellationToken token)
+    {
+        var args = new List<string> { "-hide_banner", "-nostdin", "-nostats" };
+        if (seconds is int limit)
+        {
+            args.AddRange(new[] { "-t", limit.ToString(CultureInfo.InvariantCulture) });
+        }
+
+        args.AddRange(new[] { "-i", source.Value, "-map", "0:a", "-vn", "-sn", "-af", "volumedetect", "-f", "null", "-" });
+        var run = await ProcessRunner.RunAsync(_options.FfmpegPath, args, ProcessRunnerOptions.Create(throwOnError: false), token).ConfigureAwait(false);
+        return run.ExitCode == 0 && ParsePeakVolumes(run.StandardError) is { Count: > 0 } peaks && peaks.All(peak => peak <= SilencePeakDb);
+    }
+
+    /// <summary>The <c>max_volume</c> of every audio track in a volumedetect log, in dB.</summary>
+    internal static IReadOnlyList<double> ParsePeakVolumes(string log)
+        => System.Text.RegularExpressions.Regex.Matches(log, @"max_volume: (-?[\d.]+|-inf) dB")
+            .Select(match => double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var db) ? db : double.NegativeInfinity)
+            .ToList();
 
     private static double? SourceVideoBitrateKbps(VideoProbeInfo? probe)
     {

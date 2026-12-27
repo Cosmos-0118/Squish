@@ -396,7 +396,8 @@ public sealed class HardwareConstantQualityTests
     {
         var args = HardwareConstantQuality.Arguments(Gpu("hevc_amf", VideoCodec.Hevc), 28);
 
-        Assert.Equal(new[] { "-rc", "cqp", "-qp_i", "28", "-qp_p", "28" }, args);
+        // Keyframes are quantised a little finer than the frames that build on them.
+        Assert.Equal(new[] { "-rc", "cqp", "-qp_i", "24", "-qp_p", "28" }, args);
     }
 
     [Fact]
@@ -404,7 +405,28 @@ public sealed class HardwareConstantQualityTests
     {
         var args = HardwareConstantQuality.Arguments(Gpu("av1_amf", VideoCodec.Av1), 110);
 
-        Assert.DoesNotContain("-qp_b", args);
+        Assert.Equal(new[] { "-rc", "cqp", "-qp_i", "85", "-qp_p", "110" }, args);
+    }
+
+    [Theory]
+    [InlineData("av1_amf", 60d, 600)]
+    [InlineData("hevc_amf", 30d, 300)]
+    [InlineData("av1_amf", 24d, 250)]  // never shorter than the encoder's own default
+    [InlineData("av1_amf", 240d, 600)] // seeking has to stay quick
+    [InlineData("av1_amf", null, 300)]
+    [InlineData("av1_nvenc", 60d, null)]
+    [InlineData("h264_amf", 60d, null)]
+    public void AmfKeyframesAreAboutTenSecondsApart(string encoder, double? frameRate, int? expected)
+        => Assert.Equal(expected, HardwareConstantQuality.KeyframeInterval(Gpu(encoder, VideoCodec.Av1), frameRate));
+
+    [Fact]
+    public void PeakVolumesAreReadForEveryAudioTrack()
+    {
+        const string log = "[Parsed_volumedetect_0 @ 0001] mean_volume: -91.0 dB\n[Parsed_volumedetect_0 @ 0001] max_volume: -91.0 dB\n"
+            + "[Parsed_volumedetect_0 @ 0002] max_volume: -0.3 dB\n[Parsed_volumedetect_0 @ 0003] max_volume: -inf dB\n";
+
+        Assert.Equal(new[] { -91.0, -0.3, double.NegativeInfinity }, FfmpegVideoQualitySearch.ParsePeakVolumes(log));
+        Assert.Empty(FfmpegVideoQualitySearch.ParsePeakVolumes("Output file does not contain any stream"));
     }
 
     [Fact]
@@ -504,6 +526,48 @@ public sealed class RealFfmpegVideoTests : IDisposable
 
         var topLevel = ReadTopLevelAtoms(output);
         Assert.True(topLevel.IndexOf("moov") < topLevel.IndexOf("mdat"), "moov must precede mdat (faststart)");
+    }
+
+    [ToolFact("ffmpeg", "ffprobe")]
+    public Task ASilentAudioTrackIsReencodedToAlmostNothing() => AudioIsReencodedOnlyWhenSilentAsync("anullsrc=r=48000:cl=stereo", silent: true);
+
+    [ToolFact("ffmpeg", "ffprobe")]
+    public Task AnAudibleTrackIsStillCopied() => AudioIsReencodedOnlyWhenSilentAsync("sine=frequency=440:sample_rate=48000", silent: false);
+
+    private async Task AudioIsReencodedOnlyWhenSilentAsync(string audio, bool silent)
+    {
+        var ffmpeg = ToolAvailability.Ffmpeg!;
+        var source = Path.Combine(_directory, "source.mp4");
+        await Run(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", audio,
+            "-t", "12", "-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-b:a", "192k", source); // constant bitrate: silence costs as much as sound
+
+        var options = new VideoOptimiserOptions
+        {
+            FfmpegPath = ffmpeg,
+            FfprobePath = ToolAvailability.Ffprobe!,
+            HardwareOverride = VideoHardwareCapabilities.CpuOnly
+        };
+
+        Assert.Equal(silent, await new FfmpegVideoQualitySearch(options).IsAudioSilentAsync(FilePath.From(source), CancellationToken.None));
+
+        var request = new OptimisationRequest(ItemType.Video, FilePath.From(source));
+        var result = await new VideoOptimiser(options).OptimiseAsync(request, new OptimiserExecutionContext(request.RequestId, _ => { }), CancellationToken.None);
+
+        Assert.Equal(OptimisationStatus.Succeeded, result.Status);
+        Assert.NotEqual(source, result.OutputPath!.Value.Value);
+        var before = await AudioPacketsAsync(source);
+        var after = await AudioPacketsAsync(result.OutputPath!.Value.Value);
+        Assert.NotEmpty(after); // the track itself always stays
+        Assert.Equal(silent, !before.SequenceEqual(after));
+        if (silent)
+        {
+            Assert.True(after.Sum() < 12 * 32_000 / 8, $"{after.Sum()} bytes of silence");
+        }
+
+        async Task<int[]> AudioPacketsAsync(string path)
+            => (await Run(ToolAvailability.Ffprobe!, "-v", "error", "-select_streams", "a", "-show_entries", "packet=size", "-of", "csv=p=0", path))
+                .Split(new[] { '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries).Select(size => int.Parse(size, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
     }
 
     [ToolFact("ffmpeg", "ffprobe")]

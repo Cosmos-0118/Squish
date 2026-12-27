@@ -84,9 +84,11 @@ internal static class HardwareConstantQuality
         {
             // Only H.264 uses a B-frame quantiser (a notch coarser than P, as x264 does). HEVC has no B-frames on AMD and the AV1
             // encoder is run without them, so a -qp_b there is at best reported as unused.
+            // Keyframes get a finer quantiser: every later frame builds on them, so the bits come back. At equal SSIMULACRA2
+            // that is worth 1-6% on game and web footage and nothing either way on screen recordings (AV1 -25 of 255, HEVC -4 of 51).
             return selection.Codec == VideoCodec.H264
                 ? new[] { "-rc", "cqp", "-qp_i", q, "-qp_p", q, "-qp_b", (quality + 2).ToString(System.Globalization.CultureInfo.InvariantCulture) }
-                : new[] { "-rc", "cqp", "-qp_i", q, "-qp_p", q };
+                : new[] { "-rc", "cqp", "-qp_i", Math.Max(1, quality - (selection.Codec == VideoCodec.Av1 ? 25 : 4)).ToString(System.Globalization.CultureInfo.InvariantCulture), "-qp_p", q };
         }
 
         if (selection.VideoEncoder.EndsWith("_nvenc", StringComparison.Ordinal))
@@ -96,6 +98,16 @@ internal static class HardwareConstantQuality
 
         return new[] { "-global_quality", q };
     }
+
+    /// <summary>
+    /// Frames between keyframes for AMD's AV1 and HEVC encoders: ten seconds, like x264's default. Left alone they insert one
+    /// every 250 frames - four seconds at 60 fps - and with keyframes 10-20 times the size of other frames, 600 instead was 9%
+    /// smaller at the same score on 1080p60 footage. Never fewer than those 250, and 600 at most so seeking stays quick.
+    /// </summary>
+    public static int? KeyframeInterval(VideoEncoderSelection selection, double? frameRate)
+        => selection.VideoEncoder is "av1_amf" or "hevc_amf"
+            ? (int)Math.Clamp(Math.Round((frameRate ?? 30) * 10), 250, 600)
+            : null;
 
     /// <summary>Drops rate-control flags from an encoder profile so they cannot override the constant-quality ones.</summary>
     public static IReadOnlyList<string> WithoutRateControl(IReadOnlyList<string> arguments)

@@ -96,6 +96,25 @@ public sealed class VideoOptimiser : IOptimiser
         var sourceStamp = SourceStamp.Take(plan.SourcePath);
         context.ReportProgress(5, "Preparing encoder");
 
+        // A capture tool's empty audio track costs as much as a real one; the check overlaps the search, so it adds no time.
+        using var silenceStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var silenceTask = plan.Audio.CopyStream && plan.SourceProbe?.Audio is { } track && (track.Bitrate ?? long.MaxValue) > SilentAudioBitrateKbps * 1000L && ReadString(request.Metadata, "video.audioCodec") is null
+            ? _qualitySearch.IsAudioSilentAsync(plan.SourcePath, silenceStop.Token)
+            : Task.FromResult(false);
+        try
+        {
+            return await RunVideoOptimisationAsync(request, plan, context, searchCache, sourceStamp, silenceTask, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Observe the check on every path that returned without needing its answer.
+            await silenceStop.CancelAsync().ConfigureAwait(false);
+            await silenceTask.ContinueWith(static _ => { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<OptimisationResult> RunVideoOptimisationAsync(OptimisationRequest request, VideoOptimiserPlan plan, OptimiserExecutionContext context, VideoSearchCache searchCache, SourceStamp sourceStamp, Task<bool> silentAudio, CancellationToken cancellationToken)
+    {
         var search = await _qualitySearch.SearchAsync(plan, context, searchCache, cancellationToken).ConfigureAwait(false);
         if (search is not null && IsAutoHardwareCompressionPoor(_options, plan, search))
         {
@@ -114,6 +133,11 @@ public sealed class VideoOptimiser : IOptimiser
             }
 
             plan = ApplyZeroCopyGate(plan, search);
+        }
+
+        if (await silentAudio.ConfigureAwait(false))
+        {
+            plan = WithSilentAudio(plan);
         }
 
         var tempOutput = FilePath.TempFile("squish-video", plan.OutputExtension, addUniqueSuffix: true);
@@ -245,6 +269,24 @@ public sealed class VideoOptimiser : IOptimiser
             TryDelete(tempOutput);
         }
     }
+
+    // Any AAC or Opus encoder spends next to nothing on silence, whatever its target; this is only a ceiling.
+    private const int SilentAudioBitrateKbps = 32;
+
+    /// <summary>
+    /// Re-encodes an audio track that holds nothing but silence instead of copying it: a constant-bitrate 192 kbps track was
+    /// 47% of a finished screen recording. The track stays, so players and editors see the same streams as before.
+    /// </summary>
+    private VideoOptimiserPlan WithSilentAudio(VideoOptimiserPlan plan)
+        => plan with
+        {
+            Audio = plan.Audio with
+            {
+                CopyStream = false,
+                Encoder = DetermineAudioEncoder(plan.OutputExtension, null, _options),
+                BitrateKbps = SilentAudioBitrateKbps
+            }
+        };
 
     private VideoOptimiserPlan ApplyQualitySearch(VideoOptimiserPlan plan, VideoQualitySearchResult search)
     {
@@ -1252,6 +1294,12 @@ public sealed class VideoOptimiser : IOptimiser
                 }
             }
 
+            if (HardwareConstantQuality.KeyframeInterval(selection, sourceProbe?.Video?.FrameRate) is int keyframes)
+            {
+                args.Add("-g");
+                args.Add(keyframes.ToInvariantString());
+            }
+
             // Look-ahead is an NVENC option; AMF and QSV ignore it, and -sc_threshold is an x264 concept no GPU encoder reads.
             if (lookahead.HasValue && lookahead.Value > 0 && selection.VideoEncoder.EndsWith("_nvenc", StringComparison.Ordinal))
             {
@@ -1849,9 +1897,11 @@ public sealed class VideoOptimiser : IOptimiser
     /// SVT-AV1 ships tuned for PSNR (tune=1) with variance boost off, which smooths fine texture and bands in flat or dark
     /// areas. tune=0 (visual quality) plus variance boost spends bits where the eye notices, and frequency-adaptive
     /// quantization matrices (enable-qm=1, qm-min=0: full flatness range) keep fine detail, which is what the SSIMULACRA2
-    /// search rewards: the same score is reached at a higher CRF.
+    /// search rewards: the same score is reached at a higher CRF. keyint=10s doubles SVT-AV1's own keyframe distance to x264's
+    /// usual one: 8-11% smaller at the same score on screen, web and game footage. Other tunes, ac-bias, tf-strength and
+    /// chroma-qm-min all measured within 3% of this, up on one clip and down on the next.
     /// </summary>
-    private static readonly string[] Svtav1VisualTuning = { "-svtav1-params", "tune=0:enable-variance-boost=1:enable-qm=1:qm-min=0" };
+    private static readonly string[] Svtav1VisualTuning = { "-svtav1-params", "tune=0:enable-variance-boost=1:enable-qm=1:qm-min=0:keyint=10s" };
 
     private static VideoEncoderSelection? CreateSoftwareSelection(VideoOptimiserOptions options, VideoCodec codec, bool aggressive, bool forceMp4, string requestedExtension, VideoProbeInfo? probe)
     {

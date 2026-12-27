@@ -32,7 +32,7 @@ internal sealed record EncodedCandidate(FilePath File, int Quality, double Score
 internal static class LossySearch
 {
     // ln-distortion rise per quality step when no slope has been measured yet (see the remarks); clamped when estimated.
-    private const double PriorSlope = 0.03;
+    internal const double PriorSlope = 0.03;
     private const double MinSlope = 0.012;
     private const double MaxSlope = 0.12;
 
@@ -143,7 +143,7 @@ internal static class LossySearch
     }
 
     /// <summary>ln of the remaining distortion; the floor keeps near-perfect scores (and scores above 100) finite.</summary>
-    private static double Distortion(double score) => Math.Log(Math.Max(0.5, 100.0 - score));
+    internal static double Distortion(double score) => Math.Log(Math.Max(0.5, 100.0 - score));
 
     private static int ChooseNext(
         int fail,
@@ -209,5 +209,108 @@ internal static class LossySearch
         }
 
         return PriorSlope;
+    }
+}
+
+/// <summary>
+/// Score and size of one picture against an encoder's quality setting, read off a few probes: ln(100 - score) and ln(size) are
+/// close to linear in quality (see <see cref="LossySearch"/>), so two probes describe the range between and just around them.
+/// </summary>
+internal sealed class QualityCurve
+{
+    // Plausible fall of ln(100 - score) per quality step. JPEG measures 0.011 to 0.03 between q40 and q70.
+    private const double MinSlope = 0.008;
+    private const double MaxSlope = 0.06;
+
+    // ln(size) per quality step when only one quality was measured.
+    private const double PriorSizeSlope = 0.018;
+
+    private readonly object _gate = new();
+    private readonly SortedDictionary<int, (double Distortion, double LogSize)> _probes = new();
+
+    public void Add(int quality, double score, long size)
+    {
+        lock (_gate)
+        {
+            _probes[quality] = (LossySearch.Distortion(score), Math.Log(Math.Max(1, size)));
+        }
+    }
+
+    /// <summary>Quality steps from <paramref name="quality"/> to the nearest probe; 0 when nothing was measured.</summary>
+    public int DistanceTo(int quality)
+    {
+        lock (_gate)
+        {
+            return _probes.Count == 0 ? 0 : _probes.Keys.Min(known => Math.Abs(known - quality));
+        }
+    }
+
+    /// <summary>
+    /// The lowest quality expected to reach <paramref name="score"/>, rounded towards better quality. Null when no probe
+    /// succeeded or the ceiling was measured and falls well short.
+    /// </summary>
+    public int? QualityFor(double score, int lowest, int highest)
+    {
+        lock (_gate)
+        {
+            if (_probes.Count == 0)
+            {
+                return null;
+            }
+
+            var target = LossySearch.Distortion(score);
+            var (anchor, slope, _) = Line(q => Math.Abs(_probes[q].Distortion - target));
+            var wanted = anchor + (_probes[anchor].Distortion - target) / slope;
+            if (wanted > highest && _probes.TryGetValue(highest, out var ceiling) && ceiling.Distortion > target + 0.05)
+            {
+                return null;
+            }
+
+            return (int)Math.Clamp(Math.Ceiling(wanted - 1e-6), lowest, highest);
+        }
+    }
+
+    /// <summary>
+    /// The quality expected to turn <paramref name="score"/> at <paramref name="quality"/> into <paramref name="wanted"/>, for a
+    /// score measured on something else than the probes (the full picture): only the slope is taken from them.
+    /// </summary>
+    public int Shift(int quality, double score, double wanted)
+    {
+        lock (_gate)
+        {
+            var slope = _probes.Count == 0 ? LossySearch.PriorSlope : Line(q => Math.Abs(q - quality)).Slope;
+            return quality + (int)Math.Ceiling((LossySearch.Distortion(score) - LossySearch.Distortion(wanted)) / slope - 1e-6);
+        }
+    }
+
+    public double SizeAt(int quality)
+    {
+        lock (_gate)
+        {
+            if (_probes.Count == 0)
+            {
+                return double.MaxValue;
+            }
+
+            var (anchor, _, sizeSlope) = Line(q => Math.Abs(q - quality));
+            return Math.Exp(_probes[anchor].LogSize + (quality - anchor) * sizeSlope);
+        }
+    }
+
+    // The probe that matters most, and the slopes from it to the next best one. Close neighbours are skipped: a JPEG quality
+    // step changes only some table entries, so the slope over one or two steps is mostly noise.
+    private (int Anchor, double Slope, double SizeSlope) Line(Func<int, double> distance)
+    {
+        var ordered = _probes.Keys.OrderBy(distance).ToList();
+        var anchor = ordered[0];
+        foreach (var other in ordered.Skip(1).Where(q => Math.Abs(q - anchor) >= 4))
+        {
+            var steps = (double)(other - anchor);
+            var slope = (_probes[anchor].Distortion - _probes[other].Distortion) / steps;
+            var sizeSlope = (_probes[other].LogSize - _probes[anchor].LogSize) / steps;
+            return (anchor, Math.Clamp(slope, MinSlope, MaxSlope), Math.Max(0, sizeSlope));
+        }
+
+        return (anchor, LossySearch.PriorSlope, PriorSizeSlope);
     }
 }

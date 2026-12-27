@@ -282,3 +282,76 @@ public class LossySearchTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Equal(1, calls);
     }
 }
+
+/// <summary>The two-probe score and size model large JPEGs are steered by.</summary>
+public class QualityCurveTests
+{
+    // An encoder whose distortion and size follow the model exactly: ln(100 - score) falls 0.02 per step, size grows 1.5%.
+    private static double Score(int quality) => 100 - Math.Exp(Math.Log(32) - 0.02 * (quality - 50));
+
+    private static long Size(int quality) => (long)Math.Round(100_000 * Math.Exp(0.015 * (quality - 50)));
+
+    private static QualityCurve Measured(params int[] qualities)
+    {
+        var curve = new QualityCurve();
+        foreach (var quality in qualities)
+        {
+            curve.Add(quality, Score(quality), Size(quality));
+        }
+
+        return curve;
+    }
+
+    [Theory]
+    [InlineData(68)]
+    [InlineData(70)]
+    [InlineData(74)]
+    public void PredictsTheLowestQualityThatReachesAScore(double target)
+    {
+        var predicted = Measured(42, 52).QualityFor(target, 30, 95)!.Value;
+
+        Assert.True(Score(predicted) >= target - 1e-6);
+        Assert.True(Score(predicted - 1) < target);
+    }
+
+    [Fact]
+    public void PredictsSizesBetweenAndAroundTheProbes()
+    {
+        var curve = Measured(42, 52);
+
+        foreach (var quality in new[] { 38, 47, 60 })
+        {
+            Assert.InRange(curve.SizeAt(quality) / Size(quality), 0.99, 1.01);
+        }
+    }
+
+    [Fact]
+    public void ShiftsAScoreMeasuredOnTheFullPictureByTheSlopeOnly()
+    {
+        var curve = Measured(42, 52);
+
+        // The full picture scores three points above the sample at q52; one point of that is to be given back.
+        var full = Score(52) + 3;
+        var lower = curve.Shift(52, full, full - 1);
+        Assert.InRange(lower, 48, 51);
+        Assert.InRange(curve.Shift(52, full - 1, full), 53, 56);
+        Assert.Equal(52, curve.Shift(52, full, full));
+    }
+
+    [Fact]
+    public void ACeilingThatWasMeasuredAndMissesEndsTheTrack()
+    {
+        Assert.Null(Measured(85, 95).QualityFor(95, 30, 95));
+        Assert.Null(new QualityCurve().QualityFor(68, 30, 95));
+        Assert.Equal(95, Measured(42, 52).QualityFor(95, 30, 95)); // not measured yet: worth a look
+    }
+
+    [Fact]
+    public void ANoisySlopeBetweenNeighboursIsIgnored()
+    {
+        var curve = Measured(42, 52);
+        curve.Add(53, Score(52) - 0.2, Size(53)); // q53 scoring below q52, as JPEG tables sometimes do
+
+        Assert.InRange(curve.QualityFor(74, 30, 95)!.Value, 58, 63);
+    }
+}

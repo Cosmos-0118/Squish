@@ -83,6 +83,11 @@ internal sealed class ImageEncoders
             {
                 "-quality", quality.ToString(CultureInfo.InvariantCulture),
                 "-progressive",
+                // Table 2 (tuned for MS-SSIM) instead of mozjpeg's default 3, and letting it choose how the DC scans are split (which
+                // does not touch a pixel): together 7% smaller on average at an SSIMULACRA2 score of 68 and 5% at 74, over 11 photos
+                // and game frames (from 13% smaller to, once, 1.5% larger), in the same time.
+                "-quant-table", "2",
+                "-dc-scan-opt", "2",
                 "-sample", chroma == ChromaSubsampling.Full444 ? "1x1" : "2x2",
                 "-outfile", output.Value,
                 staging.Value
@@ -111,8 +116,8 @@ internal sealed class ImageEncoders
     }
 
     /// <summary>
-    /// jpegli at a given quality. Adaptive quantisation is off: it spends bits where a human eye is least sensitive,
-    /// which SSIMULACRA2 does not reward, and it measured 5-25% smaller at the same score on photographs.
+    /// jpegli at a given quality, with its adaptive quantisation: 1-2% smaller on average at the same score than without (up to
+    /// 5% on single pictures, 3% larger at worst; 11 photos and game frames at targets 68 and 74), and a third faster.
     /// </summary>
     public async Task<FilePath?> EncodeJpegliAsync(RasterImage raster, int quality, ChromaSubsampling chroma, CancellationToken token, PpmStagingCache? stagingCache = null)
     {
@@ -129,7 +134,6 @@ internal sealed class ImageEncoders
             "-q", Math.Clamp(quality, 1, 100).ToString(CultureInfo.InvariantCulture),
             "-p", "2",
             chroma == ChromaSubsampling.Full444 ? "--chroma_subsampling=444" : "--chroma_subsampling=420",
-            "--noadaptive_quantization",
             staging.Value,
             output.Value
         };
@@ -162,7 +166,11 @@ internal sealed class ImageEncoders
     /// <param name="level">oxipng preset 0-6 (or max).</param>
     /// <param name="zopfli">Use the much slower Zopfli deflater for the last few percent.</param>
     /// <param name="strip">oxipng --strip mode: none, safe or all.</param>
-    public async Task<FilePath?> OptimisePngLosslessAsync(FilePath source, int level, bool zopfli, string strip, CancellationToken token)
+    /// <param name="palette">
+    /// The input is an indexed picture: skip the filter trials, as no filter won on every quantised screenshot tried. The deflate
+    /// level stays the preset's; the strongest one is 1.4% smaller for twice the time.
+    /// </param>
+    public async Task<FilePath?> OptimisePngLosslessAsync(FilePath source, int level, bool zopfli, string strip, CancellationToken token, bool palette = false)
     {
         var output = _temp.New("squish-png", "png");
 
@@ -199,6 +207,11 @@ internal sealed class ImageEncoders
                     // Rewrites the colour of fully transparent pixels (invisible; every visible pixel is unchanged) so
                     // erased areas stop costing bytes.
                     args.Add("--alpha");
+
+                    if (palette)
+                    {
+                        args.AddRange(new[] { "--filters", "0" });
+                    }
                 }
 
                 args.Add("--out");
@@ -242,7 +255,8 @@ internal sealed class ImageEncoders
     /// (exit code 99), which is exactly the signal we want: "this image does not survive quantisation".
     /// </summary>
     /// <param name="dither">Floyd-Steinberg dithering: hides banding in gradients, but its noise deflates badly.</param>
-    public async Task<FilePath?> QuantisePngAsync(FilePath source, int minQuality, int maxQuality, int speed, CancellationToken token, bool dither = true)
+    /// <param name="posterize">Low bits to drop from every palette colour (0 = keep all), which merges near-identical entries.</param>
+    public async Task<FilePath?> QuantisePngAsync(FilePath source, int minQuality, int maxQuality, int speed, CancellationToken token, bool dither = true, int posterize = 0)
     {
         if (_tools.Pngquant is not { } pngquant)
         {
@@ -254,12 +268,19 @@ internal sealed class ImageEncoders
         {
             "--quality", $"{Math.Clamp(minQuality, 0, 100)}-{Math.Clamp(maxQuality, 0, 100)}",
             "--speed", Math.Clamp(speed, 1, 11).ToString(CultureInfo.InvariantCulture),
-            "--strip", "--force", "--skip-if-larger"
+            // No --skip-if-larger: it judges the file before oxipng has compressed it, so it can throw away a palette that ends up
+            // smallest. The caller compares finished sizes anyway.
+            "--strip", "--force"
         };
 
         if (!dither)
         {
             args.Add("--nofs");
+        }
+
+        if (posterize > 0)
+        {
+            args.AddRange(new[] { "--posterize", Math.Clamp(posterize, 1, 4).ToString(CultureInfo.InvariantCulture) });
         }
 
         args.AddRange(new[] { "--output", output.Value, source.Value });

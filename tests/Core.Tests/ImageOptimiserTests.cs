@@ -485,6 +485,85 @@ public sealed class ImageOptimiserTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APaletteThatGreysOutASmallIconIsRejectedHoweverWellItScores(bool greyed)
+    {
+        // The stand-in pngquant always returns the same picture, with the 12x12 yellow icon either intact or turned grey.
+        // The source has a grain of one level, so its lossless file is far larger than either palette.
+        byte[] WithIcon(byte red, byte green, byte blue, bool grain = false)
+        {
+            var pixels = TestImages.GraphicRgba(Width, Height);
+            var random = new Random(5);
+            for (var i = 0; grain && i < pixels.Length; i++)
+            {
+                pixels[i] = i % 4 == 3 ? pixels[i] : (byte)Math.Clamp(pixels[i] + random.Next(-1, 2), 0, 255);
+            }
+
+            for (var y = 64; y < 76; y++)
+            {
+                for (var x = Width - 40; x < Width - 28; x++)
+                {
+                    var i = (y * Width + x) * 4;
+                    (pixels[i], pixels[i + 1], pixels[i + 2]) = (red, green, blue);
+                }
+            }
+
+            return pixels;
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "squish-pngquant-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var source = TestImages.SavePng(WithIcon(250, 200, 60, grain: true), Width, Height);
+        var output = default(FilePath?);
+        try
+        {
+            var candidate = greyed ? WithIcon(200, 200, 200) : WithIcon(248, 202, 64);
+            using (var original = ImageIO.DecodeToRaster(source.Value))
+            using (var raster = new RasterImage(Width, Height, candidate))
+            using (var reference = PerceptualReference.CreateFullCoverage(original))
+            {
+                var prepared = Path.Combine(directory, "palette.png");
+                ImageIO.WriteRasterAsPng(raster, prepared, fast: false);
+                Assert.True(reference.Score(raster) >= 68, "the score alone has to accept both pictures");
+            }
+
+            var options = new ImageOptimiserOptions { AdvancedCodecs = AdvancedCodecPreferences.Disabled with { EnablePngquant = true, PngquantPath = StubPngquant(directory) } };
+            var result = await RunAsync(new ImageOptimiser(options), source, new Dictionary<string, object?> { [OptimisationMetadata.ImageAggressive] = true, [OptimisationMetadata.ImageForceFullOptimisation] = true });
+
+            Assert.Equal(OptimisationStatus.Succeeded, result.Status);
+            output = result.OutputPath;
+            using var before = ImageIO.DecodeToRaster(source.Value);
+            using var after = ImageIO.DecodeToRaster(output!.Value.Value);
+            Assert.True(LocalColour.MaxShift(before, after) <= 20);
+            Assert.Equal(!greyed, result.Message!.Contains("palette", StringComparison.OrdinalIgnoreCase));
+            Assert.True(File.Exists(Path.Combine(directory, "called")), "the stand-in was never used");
+        }
+        finally
+        {
+            TestImages.TryDelete(source, output);
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>A pngquant that ignores its input and copies <c>palette.png</c> to the path after <c>--output</c>.</summary>
+    private static string StubPngquant(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var script = Path.Combine(directory, "pngquant.cmd");
+            File.WriteAllText(script, "@echo off\r\n:next\r\nif \"%~1\"==\"--output\" goto found\r\nshift\r\ngoto next\r\n:found\r\n"
+                + $"copy /y \"{directory}\\palette.png\" \"%~2\" >nul\r\necho x>\"{directory}\\called\"\r\nexit /b 0\r\n");
+            return script;
+        }
+
+        var tool = Path.Combine(directory, "pngquant");
+        File.WriteAllText(tool, $"#!/bin/sh\nwhile [ \"$1\" != \"--output\" ]; do shift; done\ncp '{directory}/palette.png' \"$2\"\ntouch '{directory}/called'\n");
+        File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return tool;
+    }
+
     [ToolFact("pngquant")]
     public async Task NormalModeDoesNotRequantiseAnIndexedPng()
     {
