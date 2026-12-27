@@ -248,7 +248,9 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
         // The debounce already waited `quiet` after the last event, and the share-mode probe rules out an active
         // writer, so a file untouched for most of that window counts as finished (avoids a pointless second look
         // when the timer fires a hair early relative to the file's own timestamp).
-        var settle = TimeSpan.FromTicks(quiet.Ticks * 4 / 5);
+        // A file that was just renamed into place (every browser download) was finished before it got this name, so only an open
+        // writer can hold it back.
+        var settle = entry.Payload.Renamed ? TimeSpan.Zero : TimeSpan.FromTicks(quiet.Ticks * 4 / 5);
         var probe = FileReadiness.Probe(path.Value, entry.ObservedLength, entry.ObservedTicks, _time.GetUtcNow().UtcDateTime, settle);
         switch (probe.State)
         {
@@ -692,7 +694,7 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
         Interlocked.Increment(ref _hits);
         var type = WatchPlan.ItemTypeFor(types);
         var quiet = renamed ? _options.RenameQuietPeriod : QuietPeriod(type);
-        _queue.Touch(path, new WatchHit(type, root), quiet);
+        _queue.Touch(path, new WatchHit(type, root, renamed), quiet);
     }
 
     private void OnWatcherFault(FolderWatcher watcher, Exception exception)
@@ -933,7 +935,7 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
         public DateTime LastScanUtc { get; set; }
     }
 
-    private readonly record struct WatchHit(ItemType Type, string Root);
+    private readonly record struct WatchHit(ItemType Type, string Root, bool Renamed = false);
 
     private readonly record struct DirectoryRequestContext(ItemType ItemType, FilePath Path, long Length);
 }
@@ -955,18 +957,23 @@ internal readonly record struct DirectoryServiceStats(
 
 internal sealed record FolderWatchOptions
 {
-    public TimeSpan ImageQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(120);
+    /// <summary>
+    /// How long a file must go without a change event. Only has to bridge the gap between two writes by a program that closes
+    /// the file in between; one that keeps it open is caught by the share-mode probe however long it pauses.
+    /// </summary>
+    public TimeSpan ImageQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(50);
 
-    public TimeSpan VideoQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(500);
+    public TimeSpan VideoQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(200);
 
     public TimeSpan DocumentQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(1500);
 
     /// <summary>A rename-into-place means the writer already finished, so the debounce can be much shorter.</summary>
-    public TimeSpan RenameQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(80);
+    public TimeSpan RenameQuietPeriod { get; init; } = TimeSpan.FromMilliseconds(10);
 
-    public TimeSpan BusyBackoffBase { get; init; } = TimeSpan.FromMilliseconds(250);
+    public TimeSpan BusyBackoffBase { get; init; } = TimeSpan.FromMilliseconds(100);
 
-    public TimeSpan BusyBackoffMax { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>Closing a file does not always raise an event, so this bounds how late a finished download can be noticed.</summary>
+    public TimeSpan BusyBackoffMax { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>A file that stays busy or unstable for this long is dropped (a later write event revives it).</summary>
     public TimeSpan MaxPendingAge { get; init; } = TimeSpan.FromMinutes(20);

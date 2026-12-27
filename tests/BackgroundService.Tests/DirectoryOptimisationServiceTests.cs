@@ -231,6 +231,22 @@ public sealed class DirectoryOptimisationServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ARenamedDownloadDoesNotWaitForTheQuietPeriod()
+    {
+        var service = new DirectoryOptimisationService(_coordinator, new OptimisedFileRegistry(), NullLogger<DirectoryOptimisationService>.Instance, new FakeFolderSettings(_images),
+            Fast with { ImageQuietPeriod = TimeSpan.FromSeconds(30) }, TimeProvider.System);
+        _run = Task.Run(() => service.RunAsync(_cts.Token));
+        await Task.Delay(200);
+
+        var partial = Path.Combine(_images, "fresh.png.crdownload");
+        var final = Path.Combine(_images, "fresh.png");
+        await File.WriteAllBytesAsync(partial, Bytes());
+        File.Move(partial, final);
+
+        await Eventually(() => _imageOptimiser.Processed.Contains(final, StringComparer.OrdinalIgnoreCase), message: "a file renamed into place is complete and must not sit out the quiet period");
+    }
+
+    [Fact]
     public async Task AFileStillBeingWrittenDoesNotBlockOtherFilesAndIsProcessedOnceReleased()
     {
         Start(new FakeFolderSettings(_images));
