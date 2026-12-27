@@ -186,7 +186,11 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
         // as pictures, so a 4K search cannot run on top of a batch of large images.
         var frameSize = plan.SourceProbe?.Video;
         var framePixels = frameSize is { Width: > 0, Height: > 0 } ? (long)frameSize.Width.Value * frameSize.Height.Value : 2_000_000L;
-        using var pixelLease = await PixelBudget.Shared.AcquireAsync(framePixels, cancellationToken).ConfigureAwait(false);
+        var parallelSamples = ParallelSamples(framePixels, plan.Encoder.UseHardwareEncoder);
+        using var pixelLease = await PixelBudget.Shared.AcquireAsync(framePixels * parallelSamples, cancellationToken).ConfigureAwait(false);
+
+        // One gate for the whole search: the two quantisers of the first round draw from the same allowance.
+        using var sampleGate = new SemaphoreSlim(parallelSamples);
 
         var workDirectory = TempRuns.CreateDirectory();
 
@@ -212,7 +216,17 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
                 var windows = PlanSamples(duration);
                 // Every window goes through the same filters, so the frame geometry is measured once, next to the first decode.
                 var frameSizeTask = MeasureFrameSizeAsync(plan, windows[0], cancellationToken);
-                var results = await RunWindowsAsync(windows.Count, framePixels, index => BuildReferenceAsync(plan, windows[index], cacheBudget, frameSizeTask, cache, cancellationToken)).ConfigureAwait(false);
+                SampleReference?[] results;
+                try
+                {
+                    results = await RunWindowsAsync(windows.Count, sampleGate, index => BuildReferenceAsync(plan, windows[index], cacheBudget, frameSizeTask, cache, cancellationToken)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Never leave its ffmpeg behind when a window failed or was cancelled before asking for the size.
+                    await Task.WhenAny(frameSizeTask).ConfigureAwait(false);
+                }
+
                 var built = results.OfType<SampleReference>().ToList();
                 if (built.Count < windows.Count)
                 {
@@ -253,7 +267,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             async Task<CrfProbe?> Probe(int crf, CancellationToken token)
             {
                 context.ReportProgress(8, $"Testing quality at CRF {crf}");
-                return await MeasureAsync(plan, references, framePixels, crf, workDirectory, token).ConfigureAwait(false);
+                return await MeasureAsync(plan, references, sampleGate, crf, workDirectory, token).ConfigureAwait(false);
             }
 
             // Two quantisers about ten points apart are measured together; the target normally lies between them.
@@ -306,13 +320,22 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
     private const int SvtAv1SearchHeadStart = 10;
 
     /// <summary>
-    /// Runs one task per sampled window side by side: a two-second clip cannot keep every core busy on its own. Above 1440p
-    /// they take turns, because each encoder instance then holds gigabytes. Finishes every started window before a failure
-    /// surfaces, and disposes the references that were already built.
+    /// Sample encodes that may run at once: a two-second clip cannot keep every core busy on its own, but each software encoder
+    /// holds about 0.9 GB at 1080p and several at 4K. GPU encoders hold little memory; some drivers cap concurrent sessions.
     /// </summary>
-    private static async Task<T[]> RunWindowsAsync<T>(int count, long framePixels, Func<int, Task<T>> run)
+    internal static int ParallelSamples(long framePixels, bool hardware) => framePixels switch
     {
-        using var gate = new SemaphoreSlim(framePixels > 4_000_000 ? 1 : 3);
+        <= 2_300_000 => hardware ? 4 : 3,
+        <= 4_000_000 => hardware ? 4 : 2,
+        _ => hardware ? 2 : 1
+    };
+
+    /// <summary>
+    /// Runs one task per sampled window, as many at once as <paramref name="gate"/> allows. Finishes every started window
+    /// before a failure surfaces, and disposes the references that were already built.
+    /// </summary>
+    private static async Task<T[]> RunWindowsAsync<T>(int count, SemaphoreSlim gate, Func<int, Task<T>> run)
+    {
         var tasks = Enumerable.Range(0, count).Select(async index =>
         {
             await gate.WaitAsync().ConfigureAwait(false);
@@ -384,7 +407,8 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             var framePixels = (long)(probe.Video?.Width ?? 1920) * (probe.Video?.Height ?? 1080);
             // Frames in the window are counted, not derived from the container's frame rate, so variable-frame-rate
             // recordings (screen captures that idle, phone video) are measured correctly.
-            var counts = await RunWindowsAsync(windows.Count, framePixels, index => CountWindowFramesAsync(decimation, source.Value, windows[index], cache, cancellationToken)).ConfigureAwait(false);
+            using var gate = new SemaphoreSlim(ParallelSamples(framePixels, hardware: false));
+            var counts = await RunWindowsAsync(windows.Count, gate, index => CountWindowFramesAsync(decimation, source.Value, windows[index], cache, cancellationToken)).ConfigureAwait(false);
             if (counts.Any(count => count is null))
             {
                 return null;
@@ -647,34 +671,63 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             }
         });
 
-        var stream = process.StandardOutput.BaseStream;
-        while (frames.Count < frameIndexes.Length)
+        try
         {
-            // Frames are borrowed from the scratch pool: a 1080p frame is 8 MB and a 4K one 33 MB, so allocating one per
-            // frame per probe would churn the Large Object Heap. `project` must not keep the frame (see the doc above).
-            using var frame = RasterImage.Rent(width, height);
-            var read = 0;
-            while (read < frameBytes)
+            var stream = process.StandardOutput.BaseStream;
+            while (frames.Count < frameIndexes.Length)
             {
-                var n = await stream.ReadAsync(frame.Pixels.AsMemory(read, frameBytes - read), token).ConfigureAwait(false);
-                if (n == 0)
+                // Frames are borrowed from the scratch pool: a 1080p frame is 8 MB and a 4K one 33 MB, so allocating one per
+                // frame per probe would churn the Large Object Heap. `project` must not keep the frame (see the doc above).
+                using var frame = RasterImage.Rent(width, height);
+                var read = 0;
+                while (read < frameBytes)
+                {
+                    var n = await stream.ReadAsync(frame.Pixels.AsMemory(read, frameBytes - read), token).ConfigureAwait(false);
+                    if (n == 0)
+                    {
+                        break;
+                    }
+
+                    read += n;
+                }
+
+                if (read < frameBytes)
                 {
                     break;
                 }
 
-                read += n;
+                frames.Add(project(frames.Count, frame));
             }
 
-            if (read < frameBytes)
-            {
-                break;
-            }
-
-            frames.Add(project(frames.Count, frame));
+            await process.WaitForExitAsync(token).ConfigureAwait(false);
+            return frames;
         }
+        finally
+        {
+            await StopAsync(process).ConfigureAwait(false);
+        }
+    }
 
-        await process.WaitForExitAsync(token).ConfigureAwait(false);
-        return frames;
+    /// <summary>
+    /// Ends ffmpeg if it is still running and waits for it to be gone: until then it keeps its input open, and deleting the
+    /// sample directory fails.
+    /// </summary>
+    private static async Task StopAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            // already gone, or going
+        }
     }
 
     /// <summary>Size of the frames the plan's filters produce.</summary>
@@ -732,21 +785,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
         finally
         {
             // Only the header is needed; always stop ffmpeg, including when the read is cancelled or throws.
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // already exited
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                // process is already terminating
-            }
+            await StopAsync(process).ConfigureAwait(false);
         }
 
         if (read < header.Length || header[0] != (byte)'B' || header[1] != (byte)'M')
@@ -761,7 +800,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
 
     // ---- candidate measurement ----------------------------------------------------------------------------------
 
-    private async Task<CrfProbe?> MeasureAsync(VideoOptimiserPlan plan, IReadOnlyList<SampleReference> references, long framePixels, int crf, string workDirectory, CancellationToken token)
+    private async Task<CrfProbe?> MeasureAsync(VideoOptimiserPlan plan, IReadOnlyList<SampleReference> references, SemaphoreSlim gate, int crf, string workDirectory, CancellationToken token)
     {
         long encodeMs = 0, decodeMs = 0, scoreMs = 0;
 
@@ -817,7 +856,7 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
             return frameScores.Count == 0 ? null : (bytes, reference.Window.Seconds, frameScores);
         }
 
-        var windows = await RunWindowsAsync(references.Count, framePixels, MeasureWindowAsync).ConfigureAwait(false);
+        var windows = await RunWindowsAsync(references.Count, gate, MeasureWindowAsync).ConfigureAwait(false);
         if (windows.Any(window => window is null))
         {
             return null;
@@ -881,6 +920,12 @@ internal sealed class FfmpegVideoQualitySearch : IVideoQualitySearch
                 // NVENC's two-pass analysis is much of what separates p7 from p4; samples skip it like the preset.
                 i++;
                 result.Add("disabled");
+            }
+            else if (token.Equals("-svtav1-params", StringComparison.Ordinal))
+            {
+                // Samples run side by side, so each encoder gets a smaller pool: half the memory (0.9 against 1.6 GB at 1080p),
+                // no slower in total, and the same output bytes.
+                result.Add(args[++i] + ":lp=2");
             }
             else if (token.Equals("-tune", StringComparison.Ordinal))
             {

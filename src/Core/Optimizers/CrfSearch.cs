@@ -47,10 +47,12 @@ internal static class CrfSearch
         {
             token.ThrowIfCancellationRequested();
 
-            var second = i == 0 && companion is { } paired ? probe(paired, token) : null;
-            var result = await probe(next, token).ConfigureAwait(false);
+            // WhenAll also waits for the other probe when one fails or is cancelled, so none is left running behind the caller.
+            var round = i == 0 && companion is { } paired ? new[] { probe(next, token), probe(paired, token) } : [probe(next, token)];
+            var results = await Task.WhenAll(round).ConfigureAwait(false);
+            var result = results[0];
             var failed = result is null;
-            foreach (var entry in new[] { result, second is null ? null : await second.ConfigureAwait(false) })
+            foreach (var entry in results)
             {
                 if (entry is not { } value)
                 {
@@ -77,7 +79,7 @@ internal static class CrfSearch
                 return measured.Count == 0 ? null : Conclude(measured, bestPassing, targetScore);
             }
 
-            if (second is not null)
+            if (results.Length > 1)
             {
                 // Continue from whichever of the two ended up next to the target.
                 result = bestPassing ?? lowestFailing;

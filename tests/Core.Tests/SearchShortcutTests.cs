@@ -46,6 +46,35 @@ public class SearchShortcutTests
         Assert.InRange(outcome.Chosen.Crf, scoreAt50 > 64 ? 60 : 28, scoreAt50 > 64 ? 60 : 33);
     }
 
+    [Fact]
+    public async Task AFailingProbeDoesNotLeaveItsCompanionRunning()
+    {
+        var finished = false;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => CrfSearch.FindAsync(50, 22, 60, 64, -0.8, async (crf, _) =>
+        {
+            if (crf == 50)
+            {
+                throw new OperationCanceledException();
+            }
+
+            await Task.Delay(100, CancellationToken.None);
+            finished = true;
+            return new CrfProbe(crf, 60, 500);
+        }, 4, CancellationToken.None, companionCrf: 60));
+
+        Assert.True(finished, "the caller deletes the sample directory next, so nothing may still be writing to it");
+    }
+
+    [Theory]
+    [InlineData(1920 * 1080, 3, 4)]
+    [InlineData(2560 * 1440, 2, 4)]
+    [InlineData(3840 * 2160, 1, 2)]
+    public void FewerSamplesRunSideBySideAsFramesGrow(long pixels, int software, int hardware)
+    {
+        Assert.Equal(software, FfmpegVideoQualitySearch.ParallelSamples(pixels, hardware: false));
+        Assert.Equal(hardware, FfmpegVideoQualitySearch.ParallelSamples(pixels, hardware: true));
+    }
+
     [Theory]
     [InlineData(45)]
     [InlineData(60)]

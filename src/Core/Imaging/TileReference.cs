@@ -125,20 +125,26 @@ internal sealed class TileReference : IDisposable
 
     private double ScoreTile(int index, RasterImage reference, ReadOnlySpan<byte> candidate, SampleTile tile, CancellationToken token)
     {
-        if (_prepared is not null && !_notCacheable![index])
+        if (_prepared is not null)
         {
-            var prepared = _prepared[index];
-            if (prepared is null)
+            Ssimulacra2.PreparedReference? prepared;
+
+            // Two quality probes score against the same reference at once; only one of them builds it.
+            lock (_prepared)
             {
-                // Decoded video is opaque; anything else takes the general path.
-                if (reference.HasVisibleAlpha())
+                prepared = _prepared[index];
+                if (prepared is null && !_notCacheable![index])
                 {
-                    _notCacheable[index] = true;
-                }
-                else
-                {
-                    prepared = Ssimulacra2.PrepareOpaqueRgba(reference.Span, tile.Width, tile.Height, token, pooled: true);
-                    _prepared[index] = prepared;
+                    // Decoded video is opaque; anything else takes the general path.
+                    if (reference.HasVisibleAlpha())
+                    {
+                        _notCacheable[index] = true;
+                    }
+                    else
+                    {
+                        prepared = Ssimulacra2.PrepareOpaqueRgba(reference.Span, tile.Width, tile.Height, token, pooled: true);
+                        _prepared[index] = prepared;
+                    }
                 }
             }
 
