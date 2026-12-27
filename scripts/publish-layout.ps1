@@ -27,7 +27,9 @@ try {
     function Invoke-Publish([string]$Project, [string]$Destination, [bool]$SelfContained) {
         Write-Host "Publishing $Project -> $Destination"
         $selfContainedArg = "--self-contained:$($SelfContained.ToString().ToLowerInvariant())"
-        dotnet publish $Project --configuration $Configuration --runtime $Runtime $selfContainedArg --output $Destination
+        # ReadyToRun: native code for the first job after launch, before the JIT has warmed up. In a fresh process a text
+        # DOCX went from 121 to 76 ms and a 2.3 MP JPEG from 843 to 790 ms, for 6.3 MB more on disk (2.2 MB compressed).
+        dotnet publish $Project --configuration $Configuration --runtime $Runtime $selfContainedArg -p:PublishReadyToRun=true --output $Destination
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $Project (exit code $LASTEXITCODE)." }
     }
 
