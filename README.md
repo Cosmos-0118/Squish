@@ -275,26 +275,26 @@ Squish is a hobby project and the installer is **unsigned**. Some antivirus engi
 
 <!-- This block is rewritten by the release workflow (scripts/update-release-integrity.ps1). Do not edit it by hand. -->
 <!-- release-integrity:start -->
-- **Latest release:** [Squish 2.7.1](https://github.com/Cosmos-0118/Squish/releases/tag/v2.7.1)
+- **Latest release:** [Squish 2.8.0](https://github.com/Cosmos-0118/Squish/releases/tag/v2.8.0)
 - **SHA256 checksums:**
 
   | File | SHA256 |
   | --- | --- |
-  | `Squish-2.7.1-win-x64.zip` | `bfd3e7ba23f48221606681ffc2995e8291ed706dd10c99d4a6ddd9cbcd9b53e5` |
-  | `Squish-Setup-2.7.1.exe` | `8a518538ffe7938c98f87c8fffe991dff2504fc3ed523616e4bd6fdd21c10504` |
+  | `Squish-2.8.0-win-x64.zip` | `8ef41b8878fbf4bb073ee2249f1e84dd3fd11368408d1c7ba217b4f4d35ccfee` |
+  | `Squish-Setup-2.8.0.exe` | `ce0bcf3f62633c33184a85a2a90f2fe3a77ccdc56d177ea06822db175d5d4da0` |
 
   The same values are published as `SHA256SUMS.txt` on the release page.
 
 - **Verify locally** (run it in the folder you downloaded to):
 
   ```powershell
-  CertUtil -hashfile Squish-Setup-2.7.1.exe SHA256
+  CertUtil -hashfile Squish-Setup-2.8.0.exe SHA256
   ```
 
   Or have PowerShell compare it for you; it prints `True` when the file is genuine:
 
   ```powershell
-  (Get-FileHash .\Squish-Setup-2.7.1.exe -Algorithm SHA256).Hash -eq '8a518538ffe7938c98f87c8fffe991dff2504fc3ed523616e4bd6fdd21c10504'
+  (Get-FileHash .\Squish-Setup-2.8.0.exe -Algorithm SHA256).Hash -eq 'ce0bcf3f62633c33184a85a2a90f2fe3a77ccdc56d177ea06822db175d5d4da0'
   ```
 <!-- release-integrity:end -->
 
