@@ -76,6 +76,14 @@ Name: "{autodesktop}\\{#MyAppName}"; Filename: "{app}\\{#MyAppExeName}"; Tasks: 
 [InstallDelete]
 ; Releases up to 2.3.4 shipped a second, self-contained copy of the CLI here.
 Type: filesandordirs; Name: "{app}\\cli"
+; Everything below is installed again by [Files]; removing it first drops what older releases left behind. Settings,
+; statistics and optimised images live in %APPDATA%\Squish and are not touched.
+Type: filesandordirs; Name: "{app}\\tools"; Check: IsUpgrade
+Type: files; Name: "{app}\\*.dll"; Check: IsUpgrade
+Type: files; Name: "{app}\\*.lib"; Check: IsUpgrade
+Type: files; Name: "{app}\\*.pdb"; Check: IsUpgrade
+Type: files; Name: "{app}\\*.deps.json"; Check: IsUpgrade
+Type: files; Name: "{app}\\*.runtimeconfig.json"; Check: IsUpgrade
 
 [Registry]
 ; Entries written by releases published as "Clop for Windows".
@@ -94,9 +102,6 @@ Filename: "{app}\\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: n
 Filename: "{sys}\\regsvr32.exe"; Parameters: "/u /s ""{app}\\integrations\\Squish.Integrations.Explorer.comhost.dll"""; RunOnceId: "UnregisterExplorer"
 
 [Code]
-const
-  PrevUninstallKey = 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{C6C6E8C1-6D1B-4A02-92F8-08E2E6D70B3D}';
-
 type
   TSystemTime = record
     Year: Word;
@@ -128,20 +133,11 @@ begin
   Result := IntToStr(ST.Year) + PadTwoDigits(ST.Month) + PadTwoDigits(ST.Day) + PadTwoDigits(ST.Hour) + PadTwoDigits(ST.Minute) + PadTwoDigits(ST.Second);
 end;
 
-function TryGetPreviousUninstallString(var UninstallString: string): Boolean;
+// Upgrades install over the old version, which on its own only ever adds files: before this, a machine updated a few
+// times kept about 700 MB of tools that no release uses any more. Only a folder Squish was installed in is cleaned.
+function IsUpgrade: Boolean;
 begin
-  Result := RegQueryStringValue(HKLM64, PrevUninstallKey, 'UninstallString', UninstallString) or
-            RegQueryStringValue(HKCU, PrevUninstallKey, 'UninstallString', UninstallString);
-end;
-
-function RunUninstallerSilently(const UninstallString: string): Boolean;
-var
-  ExitCode: Integer;
-begin
-  Result := False;
-  if UninstallString = '' then Exit;
-  if Exec(ExpandConstant('{cmd}'), '/C ' + UninstallString + ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    Result := ExitCode = 0;
+  Result := FileExists(ExpandConstant('{app}\\{#MyAppExeName}')) and FileExists(ExpandConstant('{app}\\unins000.exe'));
 end;
 
 procedure BackupUserData;
@@ -161,20 +157,9 @@ begin
 end;
 
 function InitializeSetup: Boolean;
-var
-  UninstallString: string;
 begin
   Result := True;
-  if TryGetPreviousUninstallString(UninstallString) then
-  begin
-    if MsgBox('A previous installation of Squish (or Clop for Windows) was detected. Remove it before continuing?', mbConfirmation, MB_YESNO) = IDYES then
-    begin
-      if not RunUninstallerSilently(UninstallString) then
-        if MsgBox('Automatic removal failed. Cancel setup?', mbConfirmation, MB_YESNO) = IDYES then
-          Result := False;
-    end;
-  end;
-  if Result then BackupUserData;
+  BackupUserData;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

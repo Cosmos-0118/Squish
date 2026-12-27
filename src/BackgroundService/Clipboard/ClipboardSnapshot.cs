@@ -6,12 +6,16 @@ namespace Squish.BackgroundService.Clipboard;
 /// Immutable representation of clipboard contents captured on the STA monitoring thread.
 /// </summary>
 /// <param name="Sequence">The Windows clipboard sequence number the snapshot was taken at.</param>
+/// <param name="IsExcluded">
+/// The contents were pasted from Win+V or opted out of clipboard monitoring; they are not a new copy to optimise.
+/// </param>
 public sealed record ClipboardSnapshot(
     IReadOnlyList<string> FilePaths,
     byte[]? ImageBytes,
     string? Text,
     bool HasOptimisationMarker,
-    uint Sequence = 0)
+    uint Sequence = 0,
+    bool IsExcluded = false)
 {
     public static ClipboardSnapshot Empty { get; } = new(Array.Empty<string>(), null, null, false);
 

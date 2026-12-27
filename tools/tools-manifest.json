@@ -90,9 +90,9 @@
     },
     {
       "name": "qpdf",
-      "version": "12.4.2",
-      "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2-msvc64.zip",
-      "sha256": "db87077e683630c1217e0e8f9a20a9749d952ab676e881c3689187763a5de25d",
+      "version": "12.4.4",
+      "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.4/qpdf-12.4.4-msvc64.zip",
+      "sha256": "1923ff288877af3ed67dcf3cfa2ef17eebb7e7b230f6775beeb2aa85dbd6cdad",
       "archiveType": "zip",
       "destination": "qpdf",
       "include": [

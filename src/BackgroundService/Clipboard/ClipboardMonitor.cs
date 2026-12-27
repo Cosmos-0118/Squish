@@ -570,6 +570,12 @@ public sealed class ClipboardMonitor : IDisposable
             return new ClipboardSnapshot(Array.Empty<string>(), null, null, true, sequence);
         }
 
+        if (dataObject.GetDataPresent(ClipboardFormats.HistoryItemId, false) ||
+            dataObject.GetDataPresent(ClipboardFormats.ExcludeFromMonitors, false))
+        {
+            return ClipboardSnapshot.Empty with { Sequence = sequence, IsExcluded = true };
+        }
+
         var filePaths = Array.Empty<string>();
         if (options.Files && dataObject.GetDataPresent(DataFormats.FileDrop, true) &&
             dataObject.GetData(DataFormats.FileDrop, true) is string[] dropList && dropList.Length > 0)

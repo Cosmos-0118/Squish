@@ -24,6 +24,10 @@ public sealed class OptimisedFileRegistry
     // matches only need to be remembered briefly; the encoded-bytes fingerprints above cover the long window.
     private readonly ConcurrentDictionary<string, DateTimeOffset> _imagePixels = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _watcherImages = new(StringComparer.OrdinalIgnoreCase);
+    // Decoded pixels of the images we put on the clipboard. Pasting one hands its pixels to another program, which
+    // re-encodes them and may save them to a watched folder or copy them back, so the byte fingerprint no longer matches.
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _outputPixels = new(StringComparer.Ordinal);
+    private static readonly TimeSpan OutputPixelsWindow = TimeSpan.FromMinutes(30);
     private readonly TimeSpan _imageWindow;
     private readonly TimeSpan _window;
     private readonly TimeProvider _time;
@@ -143,6 +147,24 @@ public sealed class OptimisedFileRegistry
         return !string.IsNullOrEmpty(pixelsKey) && CheckRecent(_imagePixels, pixelsKey, _imageWindow);
     }
 
+    /// <summary>Squish put an optimised image with these decoded pixels on the clipboard.</summary>
+    public void RegisterOutputPixels(string pixelsKey)
+    {
+        if (!string.IsNullOrEmpty(pixelsKey))
+        {
+            _outputPixels[pixelsKey] = _time.GetUtcNow();
+            CleanupStore(_outputPixels, OutputPixelsWindow);
+        }
+    }
+
+    public bool HasOutputPixels => !_outputPixels.IsEmpty;
+
+    /// <summary>True when the pixels are those of an optimised image Squish recently put on the clipboard.</summary>
+    public bool IsOutputPixels(string pixelsKey)
+    {
+        return !string.IsNullOrEmpty(pixelsKey) && CheckRecent(_outputPixels, pixelsKey, OutputPixelsWindow);
+    }
+
     /// <summary>The folder watcher started optimising this image file; the clipboard can compare its pixels against a new clipboard image.</summary>
     public void NoteWatcherImage(FilePath path)
     {
@@ -211,6 +233,7 @@ public sealed class OptimisedFileRegistry
         CleanupStore(_fingerprintLengths);
         CleanupStore(_imagePixels, _imageWindow);
         CleanupStore(_watcherImages, _imageWindow);
+        CleanupStore(_outputPixels, OutputPixelsWindow);
     }
 
     private bool CheckRecent<TKey>(ConcurrentDictionary<TKey, DateTimeOffset> store, TKey key, TimeSpan? window = null)

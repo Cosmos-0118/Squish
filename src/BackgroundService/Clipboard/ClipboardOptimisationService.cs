@@ -49,6 +49,8 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
     private volatile bool _optimiseImagePathClipboard;
     private volatile bool _optimiseDocumentClipboard;
     private string _customTemplate = string.Empty;
+    // An image is tracked once it has been captured, a debounce after Windows recorded the copy in its history.
+    private static readonly TimeSpan CopyLeadTime = TimeSpan.FromSeconds(5);
     private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
     public ClipboardOptimisationService(
@@ -280,6 +282,12 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
             return;
         }
 
+        if (snapshot.IsExcluded)
+        {
+            _logger.LogTrace("Skipping clipboard contents pasted from Win+V or excluded from monitoring.");
+            return;
+        }
+
         if (!snapshot.HasContent)
         {
             return;
@@ -436,6 +444,13 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
             return null;
         }
 
+        // The same output after another program re-encoded it (a clipboard manager, or pasted and copied back).
+        if (signature.Pixels is { } known && _optimisedFiles.IsOutputPixels(known.Key))
+        {
+            _logger.LogDebug("Clipboard image is one Squish already optimised ({Width}x{Height}); skipping.", signature.Width, signature.Height);
+            return null;
+        }
+
         // The same screenshot may also have been saved to a watched folder (Snipping Tool, PrintScreen, ShareX), where the
         // folder watcher is already optimising it. One screenshot should produce one job.
         if (signature.PixelHash is not null && MatchesWatcherImage(signature))
@@ -450,9 +465,9 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
             return null;
         }
 
-        if (signature.PixelHash is not null)
+        if (signature.Pixels is { } pixels)
         {
-            _optimisedFiles.RegisterImagePixels(new ImagePixels(signature.Width, signature.Height, signature.PixelHash).Key);
+            _optimisedFiles.RegisterImagePixels(pixels.Key);
         }
 
         var entry = _recentImages.Add(signature, sequence);
@@ -501,7 +516,7 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
                     return;
                 }
 
-                await CopyImageToClipboardAsync(path, null).ConfigureAwait(false);
+                await CopyImageToClipboardAsync(path, null, entry).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -690,7 +705,7 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
             var image = ready.First(entry => entry.Item.IsImage);
             if (image.Item.Origin != ClipboardOrigin.FileDrop)
             {
-                await CopyImageToClipboardAsync(image.Path, image.Item).ConfigureAwait(false);
+                await CopyImageToClipboardAsync(image.Path, image.Item, image.Item.ImageEntry).ConfigureAwait(false);
                 return;
             }
         }
@@ -752,7 +767,7 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
         return currentPath;
     }
 
-    private async Task CopyImageToClipboardAsync(FilePath path, ClipboardItem? item)
+    private async Task CopyImageToClipboardAsync(FilePath path, ClipboardItem? item, ClipboardImageEntry? replaces)
     {
         System.Drawing.Bitmap? bitmap = null;
         MemoryStream? bitmapStream = null;
@@ -767,6 +782,15 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
             var copyPath = _copyImageFilePath;
             var includePng = imageBytes.Length >= PngSignature.Length && imageBytes.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
 
+            var original = replaces?.Signature.Pixels;
+            var written = original is null ? null : HashPixels(imageBytes);
+            if (written is { } output && output.Key != original?.Key)
+            {
+                // A lossless result has the original's pixels; remembering those would block copying the original again.
+                _optimisedFiles.RegisterOutputPixels(output.Key);
+            }
+
+            var writtenAt = DateTimeOffset.UtcNow;
             var sequence = await _monitor.WriteAsync(
                 () =>
                 {
@@ -800,10 +824,36 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
                 }).ConfigureAwait(false);
 
             RememberOwnWrite(item, sequence);
+
+            if (original is { } before && written is { } after)
+            {
+                _ = RemoveReplacedHistoryEntriesAsync(before, after, replaces!.CreatedAt - CopyLeadTime, writtenAt);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to copy optimised clipboard image {Path} to clipboard", path.Value);
+        }
+    }
+
+    private static ImagePixels? HashPixels(byte[] imageBytes)
+    {
+        using var stream = new MemoryStream(imageBytes, writable: false);
+        return ImagePixelHasher.TryHash(stream);
+    }
+
+    /// <summary>Win+V recorded the image the user copied as well as the optimised one that replaced it; keep only ours.</summary>
+    private async Task RemoveReplacedHistoryEntriesAsync(ImagePixels original, ImagePixels written, DateTimeOffset since, DateTimeOffset writtenAt)
+    {
+        try
+        {
+            var removed = await ClipboardHistory.RemoveReplacedAsync(original, written, since, writtenAt).ConfigureAwait(false);
+            _logger.LogDebug("Removed {Count} clipboard history entries replaced by the optimised image.", removed);
+        }
+        catch (Exception ex)
+        {
+            // Cosmetic: the worst case is the extra Win+V entry.
+            _logger.LogDebug(ex, "Could not tidy the clipboard history.");
         }
     }
 
@@ -823,6 +873,8 @@ public sealed class ClipboardOptimisationService : IAsyncDisposable
                 data.SetFileDropList(files);
                 data.SetData(DataFormats.Text, string.Join(Environment.NewLine, paths.Select(path => path.Value)));
                 data.SetData(ClipboardFormats.OptimisationStatus, false, "true");
+                // Win+V does not record copied files, but it would record the path text that goes with them.
+                data.SetData(ClipboardFormats.CanIncludeInHistory, false, new byte[sizeof(int)]);
                 return data;
             }).ConfigureAwait(false);
 

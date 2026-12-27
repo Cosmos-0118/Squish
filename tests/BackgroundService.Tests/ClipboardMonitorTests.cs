@@ -236,6 +236,59 @@ public sealed class ClipboardMonitorTests : IDisposable
     }
 
     [ClipboardFact]
+    public async Task ContentsPastedFromTheWindowsHistoryAreNotReadAsANewCopy()
+    {
+        _monitor.Start();
+
+        RunSta(() =>
+        {
+            using var bitmap = new Bitmap(8, 8);
+            var data = new DataObject();
+            data.SetData(DataFormats.Bitmap, bitmap);
+            data.SetData(ClipboardFormats.HistoryItemId, new MemoryStream(new byte[] { 1 }));
+            Clipboard.SetDataObject(data, true);
+        });
+
+        await Eventually(() => !_seen.IsEmpty);
+        var snapshot = _seen.Last().Snapshot;
+        Assert.True(snapshot.IsExcluded);
+        Assert.Null(snapshot.ImageBytes);
+    }
+
+    [ClipboardFact]
+    public async Task TheOptimisedImageReplacesTheCopyInTheWindowsHistory()
+    {
+        if (await ClipboardHistory.RunOnStaAsync(() => ClipboardHistory.Read(DateTimeOffset.MaxValue)) is null)
+        {
+            return; // Win+V is turned off on this machine.
+        }
+
+        _monitor.Start();
+        var since = DateTimeOffset.UtcNow;
+        var seed = Environment.TickCount;
+        var copy = TestImages.Png(40, 30, seed: seed);
+        var optimised = TestImages.Png(40, 30, seed: seed + 1);
+        static ImagePixels Pixels(byte[] png) => ImagePixelHasher.TryHash(new MemoryStream(png))!.Value;
+        static DataObject Data(byte[] png)
+        {
+            var data = new DataObject();
+            data.SetData(DataFormats.Bitmap, true, new Bitmap(new MemoryStream(png)));
+            return data;
+        }
+
+        RunSta(() => Clipboard.SetDataObject(Data(copy), true));
+        await Task.Delay(1000);
+        var writtenAt = DateTimeOffset.UtcNow;
+        await _monitor.WriteAsync(() => Data(optimised));
+        var removed = await ClipboardHistory.RemoveReplacedAsync(Pixels(copy), Pixels(optimised), since, writtenAt);
+
+        var left = await ClipboardHistory.RunOnStaAsync(() => ClipboardHistory.Read(since));
+        Assert.Equal(1, removed);
+        Assert.Contains(left!, image => image.Pixels.Key == Pixels(optimised).Key);
+        Assert.DoesNotContain(left!, image => image.Pixels.Key == Pixels(copy).Key);
+    }
+
+    [ClipboardFact]
     public async Task RetriesWhileAnotherProcessHoldsTheClipboardOpen()
     {
         _monitor.Start();

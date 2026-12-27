@@ -291,7 +291,8 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
 
         if (type == ItemType.Image && MatchesRecentClipboardImage(path, probe.Length))
         {
-            _logger.LogDebug("Skipping {Path}; it is the screenshot the clipboard service is already optimising.", path.Value);
+            _logger.LogDebug("Skipping {Path}; it is an image the clipboard service has already handled.", path.Value);
+            ReleaseSlot(type);
             return;
         }
 
@@ -491,8 +492,8 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
 
     private bool MatchesRecentClipboardImage(FilePath path, long length)
     {
-        // Decoding costs real time, so only do it while a clipboard image is fresh, and only for files a screenshot could be.
-        if (length > MaxScreenshotBytes || !_optimisedFiles.HasRecentImagePixels)
+        // Decoding costs real time, so only do it while a clipboard image is remembered, and only for files a screenshot could be.
+        if (length > MaxScreenshotBytes || (!_optimisedFiles.HasRecentImagePixels && !_optimisedFiles.HasOutputPixels))
         {
             return false;
         }
@@ -500,11 +501,11 @@ public sealed class DirectoryOptimisationService : IAsyncDisposable
         return DecodedPixelsMatch(path);
     }
 
-    // Kept out of line so hosts without GDI+ (the CLI) never have to load it unless a clipboard image is actually fresh.
+    // Kept out of line so hosts without GDI+ (the CLI) never have to load it unless a clipboard image is actually remembered.
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private bool DecodedPixelsMatch(FilePath path) =>
         ImagePixelHasher.TryHashFile(path.Value) is { } pixels &&
-        _optimisedFiles.WasImagePixelsRecentlyHandled(pixels.Key);
+        (_optimisedFiles.WasImagePixelsRecentlyHandled(pixels.Key) || _optimisedFiles.IsOutputPixels(pixels.Key));
 
     private const long MaxScreenshotBytes = 32L * 1024 * 1024;
 

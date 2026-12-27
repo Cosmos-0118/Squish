@@ -477,6 +477,31 @@ public sealed class DirectoryOptimisationServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SkippedClipboardImagesDoNotUseUpTheJobSlots()
+    {
+        var registry = new OptimisedFileRegistry();
+        var pasted = TestImages.Png(40, 30, seed: 4);
+        using (var ms = new MemoryStream(pasted))
+        {
+            registry.RegisterOutputPixels(Squish.BackgroundService.Clipboard.ImagePixelHasher.TryHash(ms)!.Value.Key);
+        }
+
+        Start(new FakeFolderSettings(_images, imageJobs: 1), registry);
+        await Task.Delay(300);
+
+        var saved = Path.Combine(_images, "Pasted.png");
+        await File.WriteAllBytesAsync(saved, pasted);
+        await Task.Delay(500);
+        Assert.Empty(_imageOptimiser.Processed);
+
+        var next = Path.Combine(_images, "Next.png");
+        await File.WriteAllBytesAsync(next, TestImages.Png(40, 30, seed: 11));
+
+        await Eventually(() => _imageOptimiser.Processed.Contains(next, StringComparer.OrdinalIgnoreCase));
+        Assert.DoesNotContain(saved, _imageOptimiser.Processed, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task WatcherNotesImagesItOptimisesSoTheClipboardCanMatchThem()
     {
         var registry = new OptimisedFileRegistry();

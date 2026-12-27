@@ -10,7 +10,8 @@ using System.Runtime.Versioning;
 namespace Squish.BackgroundService.Clipboard;
 
 /// <summary>Decoded size and alpha-stripped pixel digest of an image: the same picture gives the same value however it was encoded.</summary>
-internal readonly record struct ImagePixels(int Width, int Height, string Hash)
+/// <param name="HasTransparency">Some pixels are not fully opaque. Not part of the identity (<see cref="Key"/>).</param>
+internal readonly record struct ImagePixels(int Width, int Height, string Hash, bool HasTransparency = false)
 {
     public string Key => $"{Width}x{Height}:{Hash}";
 }
@@ -56,6 +57,7 @@ internal static class ImagePixelHasher
                 BinaryPrimitives.WriteInt32LittleEndian(size[4..], height);
                 hash.Append(size);
 
+                var transparent = false;
                 var rowBytes = width * 4;
                 var row = ArrayPool<byte>.Shared.Rent(rowBytes);
                 try
@@ -66,6 +68,7 @@ internal static class ImagePixelHasher
                         Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
                         for (var i = 3; i < rowBytes; i += 4)
                         {
+                            transparent |= row[i] != 255;
                             row[i] = 0;
                         }
 
@@ -77,7 +80,7 @@ internal static class ImagePixelHasher
                     ArrayPool<byte>.Shared.Return(row);
                 }
 
-                return new ImagePixels(width, height, Convert.ToHexString(hash.GetCurrentHash()));
+                return new ImagePixels(width, height, Convert.ToHexString(hash.GetCurrentHash()), transparent);
             }
             finally
             {

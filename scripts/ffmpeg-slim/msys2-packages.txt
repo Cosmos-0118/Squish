@@ -1,4 +1,6 @@
 # MSYS2 packages the slim FFmpeg build needs (UCRT64). One per line; read by build-local.sh's check and by CI.
+# The codec DLLs are whatever MSYS2 ships on the day of the build, and CI caches the result under a hash of this folder.
+# Bump this date to rebuild with newer codecs: 2026-12-27 (x265 4.4)
 make
 diffutils
 git

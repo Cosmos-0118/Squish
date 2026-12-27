@@ -40,6 +40,12 @@ internal sealed record ClipboardImageSignature(long Length, string ByteHash, int
     /// <summary>The same key the optimised-file registry uses, so registry lookups work on clipboard bytes directly.</summary>
     public FileFingerprint Fingerprint => new(Length, ByteHash);
 
+    /// <summary>The decoded pixels, or null when <see cref="PixelHash"/> is.</summary>
+    public ImagePixels? Pixels => PixelHash is null ? null : new ImagePixels(Width, Height, PixelHash, HasTransparency);
+
+    /// <summary>Some pixels are not fully opaque. False when unknown (no pixel hash).</summary>
+    public bool HasTransparency { get; private init; }
+
     public bool IsSameImageAs(ClipboardImageSignature other)
     {
         if (Length == other.Length && string.Equals(ByteHash, other.ByteHash, StringComparison.Ordinal))
@@ -61,13 +67,13 @@ internal sealed record ClipboardImageSignature(long Length, string ByteHash, int
         var byteHash = FileFingerprint.FromBytes(pngBytes).Hash;
         var (width, height) = TryReadPngSize(pngBytes);
 
-        string? pixelHash = null;
+        ImagePixels? pixels = null;
         if (width > 0 && height > 0 && (long)width * height <= MaxPixelHashPixels)
         {
-            pixelHash = TryHashPixels(pngBytes, width, height);
+            pixels = TryHashPixels(pngBytes, width, height);
         }
 
-        return new ClipboardImageSignature(pngBytes.LongLength, byteHash, width, height, pixelHash);
+        return new ClipboardImageSignature(pngBytes.LongLength, byteHash, width, height, pixels?.Hash) { HasTransparency = pixels?.HasTransparency ?? false };
     }
 
     internal static (int Width, int Height) TryReadPngSize(ReadOnlySpan<byte> png)
@@ -85,9 +91,9 @@ internal sealed record ClipboardImageSignature(long Length, string ByteHash, int
             : ((int)width, (int)height);
     }
 
-    private static string? TryHashPixels(byte[] pngBytes, int width, int height)
+    private static ImagePixels? TryHashPixels(byte[] pngBytes, int width, int height)
     {
         using var stream = new MemoryStream(pngBytes, writable: false);
-        return ImagePixelHasher.TryHash(stream, width, height)?.Hash;
+        return ImagePixelHasher.TryHash(stream, width, height);
     }
 }
